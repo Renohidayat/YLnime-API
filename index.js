@@ -5,8 +5,13 @@ const route = require("./src/router/route");
 
 const app = express();
 
+app.disable("x-powered-by");
 app.use(cors());
 app.use(compression());
+app.use((req, res, next) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  next();
+});
 app.use(route);
 
 // Global error handler

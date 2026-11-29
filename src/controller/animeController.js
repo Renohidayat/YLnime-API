@@ -1,5 +1,11 @@
 const axios = require("axios");
-const { BASE_URL, USER_AGENT, TIMEOUT, RETRY_CONFIG } = require("../constant/config");
+const {
+  BASE_URL,
+  USER_AGENT,
+  TIMEOUT,
+  RETRY_CONFIG,
+  IS_VERCEL,
+} = require("../constant/config");
 const { scrapeOngoing } = require("../scraper/ongoing");
 const { scrapeCompleted } = require("../scraper/completed");
 const { scrapeMovie } = require("../scraper/movie");
@@ -10,6 +16,7 @@ const { scrapeAnimeList } = require("../scraper/animeList");
 const { scrapeGenres, scrapeAnimeByGenre } = require("../scraper/genre");
 const { scrapeDetail } = require("../scraper/detail");
 const { scrapeEpisode } = require("../scraper/episode");
+const { scrapeRecommendations } = require("../scraper/recommendation");
 
 function handleEndpoint(name, fetcherFn, fallbackMessage) {
   return async function controller(req, res) {
@@ -34,6 +41,30 @@ function handleEndpoint(name, fetcherFn, fallbackMessage) {
   };
 }
 
+function handlePaginatedEndpoint(name, fetcherFn, fallbackMessage) {
+  return async function controller(req, res) {
+    try {
+      const { items, pagination } = await fetcherFn(req);
+      return res.status(200).json({
+        status: true,
+        message: "success",
+        data: items,
+        pagination,
+      });
+    } catch (error) {
+      console.error(`[${name}]`, error.message);
+      if (!res.headersSent) {
+        const statusCode = error.statusCode || 500;
+        return res.status(statusCode).json({
+          status: false,
+          message: error.message || fallbackMessage,
+          data: null,
+        });
+      }
+    }
+  };
+}
+
 function getApiInfo(req, res) {
   try {
     return res.status(200).json({
@@ -41,18 +72,20 @@ function getApiInfo(req, res) {
       message: "success",
       data: {
         name: "YLnime Anime REST API",
-        version: "1.0.0",
+        version: "1.1.0",
         endpoints: {
           info: "/",
+          health: "/health",
           ongoing: "/api/v1/ongoing",
-          completed: "/api/v1/completed",
+          completed: "/api/v1/completed?page=1",
           movie: "/api/v1/movie",
-          latest: "/api/v1/latest",
+          latest: "/api/v1/latest?page=1",
+          recommendations: "/api/v1/recommendations",
           schedule: "/api/v1/schedule",
           search: "/api/v1/search/:query",
-          animeList: "/api/v1/anime-list",
+          animeList: "/api/v1/anime-list?letter=A",
           genres: "/api/v1/genres",
-          genreAnime: "/api/v1/genres/:genre",
+          genreAnime: "/api/v1/genres/:genre?page=1",
           detail: "/api/v1/detail/:slug",
           episode: "/api/v1/episode/:slug/:episodeId",
           proxyImage: "/api/v1/proxy-image?url={imageUrl}",
@@ -69,6 +102,18 @@ function getApiInfo(req, res) {
       });
     }
   }
+}
+
+function getHealth(req, res) {
+  res.set("Cache-Control", "no-store");
+  return res.status(200).json({
+    status: true,
+    message: "ok",
+    data: {
+      uptime_seconds: Math.floor(process.uptime()),
+      environment: IS_VERCEL ? "vercel" : "node",
+    },
+  });
 }
 
 function isPrivateOrLocalHost(hostname) {
@@ -109,6 +154,21 @@ function isPrivateOrLocalHost(hostname) {
   return false;
 }
 
+function validateExternalUrl(rawUrl) {
+  const parsed = new URL(rawUrl);
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    const err = new Error("Invalid image URL");
+    err.statusCode = 400;
+    throw err;
+  }
+  if (isPrivateOrLocalHost(parsed.hostname)) {
+    const err = new Error("Disallowed image host");
+    err.statusCode = 400;
+    throw err;
+  }
+  return parsed;
+}
+
 async function proxyImage(req, res) {
   const imageUrl = (req.query.url || "").trim();
   if (!imageUrl) {
@@ -121,35 +181,35 @@ async function proxyImage(req, res) {
 
   let parsedUrl;
   try {
-    parsedUrl = new URL(imageUrl);
-    if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
-      throw new Error("Invalid protocol");
-    }
-  } catch {
-    return res.status(400).json({
+    parsedUrl = validateExternalUrl(imageUrl);
+  } catch (err) {
+    return res.status(err.statusCode || 400).json({
       status: false,
-      message: "Invalid image URL",
-      data: null,
-    });
-  }
-
-  if (isPrivateOrLocalHost(parsedUrl.hostname)) {
-    return res.status(400).json({
-      status: false,
-      message: "Disallowed image host",
+      message: err.statusCode ? err.message : "Invalid image URL",
       data: null,
     });
   }
 
   try {
+    const maxAttempts = IS_VERCEL ? 2 : RETRY_CONFIG.maxRetries;
     let lastError = null;
-    for (let attempt = 1; attempt <= RETRY_CONFIG.maxRetries; attempt++) {
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       try {
         const response = await axios.get(parsedUrl.toString(), {
           responseType: "stream",
           timeout: TIMEOUT,
           maxRedirects: 3,
           maxContentLength: 10 * 1024 * 1024,
+          beforeRedirect: (options) => {
+            const targetHost = options.hostname || "";
+            if (isPrivateOrLocalHost(targetHost)) {
+              const err = new Error("Disallowed image host");
+              err.statusCode = 400;
+              err.noRetry = true;
+              throw err;
+            }
+          },
           headers: {
             Referer: `${BASE_URL}/`,
             "User-Agent": USER_AGENT,
@@ -195,9 +255,16 @@ async function proxyImage(req, res) {
         lastError = new Error(`Image host returned HTTP ${response.status}`);
       } catch (err) {
         lastError = err;
+        if (err.noRetry) {
+          return res.status(err.statusCode || 400).json({
+            status: false,
+            message: err.message,
+            data: null,
+          });
+        }
       }
 
-      if (attempt < RETRY_CONFIG.maxRetries) {
+      if (attempt < maxAttempts) {
         await new Promise((resolve) =>
           setTimeout(resolve, RETRY_CONFIG.backoffMs * attempt)
         );
@@ -226,12 +293,13 @@ async function proxyImage(req, res) {
 
 module.exports = {
   getApiInfo,
+  getHealth,
   getOngoing: handleEndpoint(
     "getOngoing",
     () => scrapeOngoing(),
     "Failed to fetch ongoing anime"
   ),
-  getCompleted: handleEndpoint(
+  getCompleted: handlePaginatedEndpoint(
     "getCompleted",
     (req) => scrapeCompleted(req.query.page),
     "Failed to fetch completed anime"
@@ -241,10 +309,15 @@ module.exports = {
     () => scrapeMovie(),
     "Failed to fetch movie anime"
   ),
-  getLatest: handleEndpoint(
+  getLatest: handlePaginatedEndpoint(
     "getLatest",
     (req) => scrapeLatest(req.query.page),
     "Failed to fetch latest anime"
+  ),
+  getRecommendations: handleEndpoint(
+    "getRecommendations",
+    () => scrapeRecommendations(),
+    "Failed to fetch recommended anime"
   ),
   getSchedule: handleEndpoint(
     "getSchedule",
@@ -258,7 +331,7 @@ module.exports = {
   ),
   getAnimeList: handleEndpoint(
     "getAnimeList",
-    () => scrapeAnimeList(),
+    (req) => scrapeAnimeList(req.query.letter || req.query.l),
     "Failed to fetch anime list"
   ),
   getGenres: handleEndpoint(
@@ -266,7 +339,7 @@ module.exports = {
     () => scrapeGenres(),
     "Failed to fetch genres"
   ),
-  getAnimeByGenre: handleEndpoint(
+  getAnimeByGenre: handlePaginatedEndpoint(
     "getAnimeByGenre",
     (req) => scrapeAnimeByGenre(req.params.genre, req.query.page),
     "Failed to fetch anime by genre"
@@ -283,4 +356,5 @@ module.exports = {
     "Failed to fetch episode detail"
   ),
   proxyImage,
+  isPrivateOrLocalHost,
 };

@@ -26,6 +26,7 @@ const CACHE_MAX_SIZE = 500;
 module.exports = {
   BASE_URL,
   baseUrl: BASE_URL,
+  IS_VERCEL,
   USER_AGENT,
   TIMEOUT,
   DEFAULT_HEADERS,

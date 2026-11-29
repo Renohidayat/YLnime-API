@@ -1,3 +1,5 @@
+const { BASE_URL } = require("../constant/config");
+
 /**
  * Extract a query parameter value from a relative or absolute href string.
  * @param {string} href Link href
@@ -14,6 +16,41 @@ function extractQueryParam(href, param) {
   } catch {
     return "";
   }
+}
+
+/**
+ * Convert a relative or root-relative YLnime href into an absolute URL.
+ * @param {string} href Relative or absolute href
+ * @returns {string} Absolute URL or empty string
+ */
+function toAbsoluteUrl(href) {
+  const clean = (href || "").trim();
+  if (!clean) return "";
+  if (clean.startsWith("http://") || clean.startsWith("https://")) {
+    return clean;
+  }
+  if (clean.startsWith("?")) {
+    return `${BASE_URL}/${clean}`;
+  }
+  return `${BASE_URL}/${clean.replace(/^\//, "")}`;
+}
+
+/**
+ * Parse and validate optional page query parameter.
+ * @param {string|number|undefined} rawPage Raw page input
+ * @returns {number} Validated positive integer page (defaults to 1)
+ */
+function parsePageNumber(rawPage) {
+  if (rawPage === undefined || rawPage === null || rawPage === "") {
+    return 1;
+  }
+  const pageNum = Number(rawPage);
+  if (!Number.isInteger(pageNum) || pageNum < 1) {
+    const err = new Error("Invalid page number");
+    err.statusCode = 400;
+    throw err;
+  }
+  return pageNum;
 }
 
 /**
@@ -50,4 +87,46 @@ function parseAnimeCards($, container = null, { includeDay = true } = {}) {
   return results;
 }
 
-module.exports = { extractQueryParam, parseAnimeCards };
+/**
+ * Parse pagination links (`a[href*="page="]`) on list pages.
+ * @param {import("cheerio").CheerioAPI} $ Cheerio instance
+ * @param {number} currentPage Active page number
+ * @returns {{ current_page: number, has_prev: boolean, has_next: boolean, prev_page: number|null, next_page: number|null }}
+ */
+function parsePagination($, currentPage = 1) {
+  let hasPrev = currentPage > 1;
+  let hasNext = false;
+  let prevPage = currentPage > 1 ? currentPage - 1 : null;
+  let nextPage = null;
+
+  $('a[href*="page="]').each((_, el) => {
+    const href = ($(el).attr("href") || "").trim();
+    const text = $(el).text().trim().toLowerCase();
+    const targetPage = Number(extractQueryParam(href, "page"));
+    if (!Number.isInteger(targetPage) || targetPage < 1) return;
+
+    if (text.includes("berikut") || targetPage > currentPage) {
+      hasNext = true;
+      nextPage = targetPage;
+    } else if (text.includes("sebelum") || targetPage < currentPage) {
+      hasPrev = true;
+      prevPage = targetPage;
+    }
+  });
+
+  return {
+    current_page: currentPage,
+    has_prev: hasPrev,
+    has_next: hasNext,
+    prev_page: prevPage,
+    next_page: nextPage,
+  };
+}
+
+module.exports = {
+  extractQueryParam,
+  toAbsoluteUrl,
+  parsePageNumber,
+  parseAnimeCards,
+  parsePagination,
+};

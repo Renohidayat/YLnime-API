@@ -1,6 +1,11 @@
 const cheerio = require("cheerio");
 const { fetchPage } = require("../helper/fetcher");
-const { extractQueryParam, parseAnimeCards } = require("../helper/parser");
+const {
+  extractQueryParam,
+  parsePageNumber,
+  parseAnimeCards,
+  parsePagination,
+} = require("../helper/parser");
 const { BASE_URL } = require("../constant/config");
 
 /**
@@ -37,7 +42,7 @@ async function scrapeGenres() {
  * Scrape anime list by genre slug from /genre.php?g={genre}
  * @param {string} genre Genre slug
  * @param {number|string} [page=1] Optional page number
- * @returns {Promise<Array>} Anime list for the genre
+ * @returns {Promise<{ items: Array, pagination: object }>} Anime list and pagination
  */
 async function scrapeAnimeByGenre(genre, page = 1) {
   const cleanGenre = (genre || "").trim();
@@ -47,7 +52,7 @@ async function scrapeAnimeByGenre(genre, page = 1) {
     throw err;
   }
 
-  const pageNum = Number(page);
+  const pageNum = parsePageNumber(page);
   const url =
     pageNum > 1
       ? `${BASE_URL}/genre.php?g=${encodeURIComponent(cleanGenre)}&page=${pageNum}`
@@ -56,7 +61,10 @@ async function scrapeAnimeByGenre(genre, page = 1) {
   try {
     const html = await fetchPage(url, 3600);
     const $ = cheerio.load(html);
-    return parseAnimeCards($, null, { includeDay: true });
+    return {
+      items: parseAnimeCards($, null, { includeDay: true }),
+      pagination: parsePagination($, pageNum),
+    };
   } catch (error) {
     console.error(`[scrapeAnimeByGenre] ${url}:`, error.message);
     throw error;

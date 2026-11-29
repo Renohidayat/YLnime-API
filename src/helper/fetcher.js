@@ -21,6 +21,7 @@ const httpsAgent = new https.Agent({
 });
 
 const cache = new Map();
+const inFlight = new Map();
 
 function getCached(key) {
   const entry = cache.get(key);
@@ -57,18 +58,7 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-/**
- * Fetch HTML page with retry, backoff, Cloudflare detection, and in-memory cache.
- * @param {string} url Target URL
- * @param {number} ttlSeconds Cache TTL in seconds
- * @returns {Promise<string>} HTML content
- */
-async function fetchPage(url, ttlSeconds = 600) {
-  const cached = getCached(url);
-  if (cached && cached.isFresh) {
-    return cached.html;
-  }
-
+async function performFetchWithRetry(url, ttlSeconds, cached) {
   const maxAttempts = RETRY_CONFIG.maxRetries + 1;
   let lastError = null;
 
@@ -84,7 +74,7 @@ async function fetchPage(url, ttlSeconds = 600) {
 
       if (response.status !== 200) {
         const err = new Error(`Source returned HTTP ${response.status}`);
-        // Avoid retrying deterministic 4xx client errors other than 408/429
+        err.statusCode = 502;
         if (
           response.status >= 400 &&
           response.status < 500 &&
@@ -102,15 +92,16 @@ async function fetchPage(url, ttlSeconds = 600) {
           : String(response.data || "");
 
       if (isCloudflareChallenge(html)) {
-        const err = new Error(
-          "Source is temporarily unavailable (anti-bot)"
-        );
+        const err = new Error("Source is temporarily unavailable (anti-bot)");
+        err.statusCode = 503;
         err.noRetry = true;
         throw err;
       }
 
       if (html.trim().length < 100) {
-        throw new Error("Failed to fetch data from source");
+        const err = new Error("Failed to fetch data from source");
+        err.statusCode = 502;
+        throw err;
       }
 
       setCached(url, html, ttlSeconds);
@@ -129,18 +120,58 @@ async function fetchPage(url, ttlSeconds = 600) {
     return cached.html;
   }
 
-  const message =
+  const isKnownSourceError =
     lastError &&
     (lastError.message.startsWith("Source returned HTTP") ||
-      lastError.message.startsWith("Source is temporarily unavailable"))
-      ? lastError.message
-      : "Failed to fetch data from source";
+      lastError.message.startsWith("Source is temporarily unavailable"));
+
+  const finalErr = new Error(
+    isKnownSourceError ? lastError.message : "Failed to fetch data from source"
+  );
+  finalErr.statusCode =
+    (lastError && lastError.statusCode) ||
+    (lastError && lastError.code === "ECONNABORTED" ? 504 : 502);
 
   console.error(
     `[fetchPage] Failed for ${url}:`,
     lastError ? lastError.message : "Unknown error"
   );
-  throw new Error(message);
+  throw finalErr;
 }
 
-module.exports = { fetchPage };
+/**
+ * Fetch HTML page with in-flight deduplication, retry, backoff,
+ * Cloudflare detection, and in-memory cache.
+ * @param {string} url Target URL
+ * @param {number} ttlSeconds Cache TTL in seconds
+ * @returns {Promise<string>} HTML content
+ */
+async function fetchPage(url, ttlSeconds = 600) {
+  const cached = getCached(url);
+  if (cached && cached.isFresh) {
+    return cached.html;
+  }
+
+  // Coalesce concurrent requests for the same URL to protect upstream rate limits
+  if (inFlight.has(url)) {
+    return inFlight.get(url);
+  }
+
+  const promise = performFetchWithRetry(url, ttlSeconds, cached).finally(() => {
+    inFlight.delete(url);
+  });
+
+  inFlight.set(url, promise);
+  return promise;
+}
+
+function clearFetchCache() {
+  cache.clear();
+  inFlight.clear();
+}
+
+module.exports = {
+  fetchPage,
+  clearFetchCache,
+  isCloudflareChallenge,
+};

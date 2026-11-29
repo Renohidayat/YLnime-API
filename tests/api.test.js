@@ -1,0 +1,286 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const http = require("node:http");
+const axios = require("axios");
+const cheerio = require("cheerio");
+
+const {
+  extractQueryParam,
+  toAbsoluteUrl,
+  parsePageNumber,
+  parseAnimeCards,
+  parsePagination,
+} = require("../src/helper/parser");
+const {
+  fetchPage,
+  clearFetchCache,
+  isCloudflareChallenge,
+} = require("../src/helper/fetcher");
+const cacheMiddleware = require("../src/helper/cacheMiddleware");
+const { clearResponseCache } = require("../src/helper/cacheMiddleware");
+const { scrapeEpisode } = require("../src/scraper/episode");
+const { scrapeDetail } = require("../src/scraper/detail");
+const { isPrivateOrLocalHost } = require("../src/controller/animeController");
+const { BASE_URL } = require("../src/constant/config");
+const app = require("../index");
+
+test("parser helpers handle query params, absolute URLs, Cover alt fallback, and pagination", () => {
+  assert.equal(
+    extractQueryParam("index.php?series=1piece-sub-indo", "series"),
+    "1piece-sub-indo"
+  );
+  assert.equal(extractQueryParam("invalid-no-query", "series"), "");
+  assert.equal(
+    toAbsoluteUrl("?series=one&reso=720p"),
+    `${BASE_URL}/?series=one&reso=720p`
+  );
+  assert.equal(parsePageNumber(undefined), 1);
+  assert.equal(parsePageNumber("2"), 2);
+  assert.throws(() => parsePageNumber("0"), { statusCode: 400 });
+  assert.throws(() => parsePageNumber("abc"), { statusCode: 400 });
+
+  const html = `
+    <div class="card h-100">
+      <div class="card-img-wrapper">
+        <img src="https://img.test/a.jpg" class="card-img-top" alt="Cover">
+        <a href="?series=naruto-fixed" class="stretched-link"></a>
+      </div>
+      <div class="card-body"><h6 class="card-title">Naruto</h6></div>
+    </div>
+    <a href="completed.php?page=1">Sebelumnya</a>
+    <a href="completed.php?page=3">Berikutnya</a>
+  `;
+  const $ = cheerio.load(html);
+  const cards = parseAnimeCards($, null, { includeDay: false });
+  assert.deepEqual(cards, [
+    { title: "Naruto", slug: "naruto-fixed", thumb: "https://img.test/a.jpg" },
+  ]);
+  assert.deepEqual(parsePagination($, 2), {
+    current_page: 2,
+    has_prev: true,
+    has_next: true,
+    prev_page: 1,
+    next_page: 3,
+  });
+});
+
+test("fetcher deduplicates concurrent requests, detects Cloudflare, and serves stale cache on outage", async () => {
+  clearFetchCache();
+  const originalGet = axios.get;
+  const padding = "x".repeat(120);
+  let callCount = 0;
+
+  try {
+    // 1. Concurrent deduplication
+    axios.get = async () => {
+      callCount++;
+      await new Promise((r) => setTimeout(r, 20));
+      return { status: 200, data: `<html><body>${padding}</body></html>` };
+    };
+
+    const [a, b] = await Promise.all([
+      fetchPage("https://example.test/dedup", 1),
+      fetchPage("https://example.test/dedup", 1),
+    ]);
+    assert.equal(callCount, 1);
+    assert.equal(a, b);
+
+    // 2. Stale cache fallback after TTL expires and upstream returns 500
+    await new Promise((r) => setTimeout(r, 1100));
+    axios.get = async () => ({ status: 500, data: "Server Error" });
+    const stale = await fetchPage("https://example.test/dedup", 1);
+    assert.match(stale, /<html>/);
+
+    // 3. Cloudflare challenge detection
+    assert.equal(isCloudflareChallenge("<title>Just a moment...</title>"), true);
+    axios.get = async () => ({
+      status: 200,
+      data: "<html><title>Just a moment...</title>cf-browser-verification</html>",
+    });
+    await assert.rejects(() => fetchPage("https://example.test/cf", 60), {
+      message: "Source is temporarily unavailable (anti-bot)",
+      statusCode: 503,
+    });
+  } finally {
+    axios.get = originalGet;
+    clearFetchCache();
+  }
+});
+
+test("scrapeDetail and scrapeEpisode parse rich metadata and return 404 on missing pages", async () => {
+  clearFetchCache();
+  const originalGet = axios.get;
+
+  try {
+    axios.get = async (url) => {
+      if (url.includes("episode=missing")) {
+        return {
+          status: 200,
+          data: `<html><head><title>One Piece | YLnime</title></head><body><ol class="breadcrumb"><li id="ylBcEp">Episode</li></ol><h3 id="ylJudulEp">One Piece - YLnime</h3>${" ".repeat(120)}</body></html>`,
+        };
+      }
+      if (url.includes("episode=ep-8")) {
+        return {
+          status: 200,
+          data: `
+            <html><head><title>Nonton Demo Episode 8 Sub Indo</title></head><body>
+              <ol class="breadcrumb"><li><a href="index.php?series=demo">Demo Anime</a></li><li id="ylBcEp">Episode 8</li></ol>
+              <h3 id="ylJudulEp">Demo Anime Episode 8 - YLnime</h3>
+              <a href="?series=demo&episode=ep-7">Prev Ep</a>
+              <a href="?series=demo&episode=ep-9">Next Ep</a>
+              <a class="yl-reso-btn" href="?series=demo&episode=ep-8&reso=360p">360p</a>
+              <a class="yl-reso-btn active" href="?series=demo&episode=ep-8&reso=720p">720p</a>
+              ${" ".repeat(120)}
+            </body></html>
+          `,
+        };
+      }
+      if (url.includes("series=demo")) {
+        return {
+          status: 200,
+          data: `
+            <html><body>
+              <div class="col-md-9">
+                <h1>Demo Anime</h1>
+                <span class="text-success fw-bold fs-6">Ongoing</span>
+                <span class="border border-secondary px-2 py-1">TV</span>
+                <span class="text-muted small">2026</span>
+                <p class="text-light">Sinopsis demo.</p>
+                <a href="index.php?search=Action">Action,</a>
+                <a href="?series=demo&episode=ep-8"><span>Episode 8</span><small class="text-muted">29 November, 2026</small></a>
+              </div>
+              <img class="img-fluid" src="https://cdn.myanimelist.net/images/anime/1.jpg">
+              ${" ".repeat(120)}
+            </body></html>
+          `,
+        };
+      }
+      return {
+        status: 200,
+        data: `<html><body><div>Homepage</div>${" ".repeat(120)}</body></html>`,
+      };
+    };
+
+    const detail = await scrapeDetail("demo");
+    assert.equal(detail.title, "Demo Anime");
+    assert.equal(detail.status, "Ongoing");
+    assert.equal(detail.type, "TV");
+    assert.deepEqual(detail.genres, ["Action"]);
+    assert.equal(detail.episode_count, 1);
+
+    await assert.rejects(() => scrapeDetail("missing-series"), {
+      statusCode: 404,
+    });
+
+    const ep = await scrapeEpisode("demo", "ep-8");
+    assert.equal(ep.title, "Demo Anime Episode 8");
+    assert.equal(ep.series_title, "Demo Anime");
+    assert.equal(ep.episode_label, "Episode 8");
+    assert.equal(ep.active_resolution, "720p");
+    assert.equal(
+      ep.streaming_links["720p"],
+      `${BASE_URL}/?series=demo&episode=ep-8&reso=720p`
+    );
+    assert.deepEqual(ep.navigation, {
+      prev_episode_id: "ep-7",
+      next_episode_id: "ep-9",
+    });
+
+    await assert.rejects(() => scrapeEpisode("demo", "missing"), {
+      statusCode: 404,
+    });
+    await assert.rejects(() => scrapeEpisode("demo", "ep-8", "4k"), {
+      statusCode: 400,
+    });
+  } finally {
+    axios.get = originalGet;
+    clearFetchCache();
+  }
+});
+
+test("SSRF host checks, health endpoint, and cacheMiddleware work as expected", async () => {
+  assert.equal(isPrivateOrLocalHost("127.0.0.1"), true);
+  assert.equal(isPrivateOrLocalHost("169.254.169.254"), true);
+  assert.equal(isPrivateOrLocalHost("192.168.1.1"), true);
+  assert.equal(isPrivateOrLocalHost("localhost"), true);
+  assert.equal(isPrivateOrLocalHost("cdn.myanimelist.net"), false);
+
+  clearResponseCache();
+  const server = http.createServer(app);
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+
+  try {
+    const { port } = server.address();
+    const base = `http://127.0.0.1:${port}`;
+
+    const health = await fetch(`${base}/health`);
+    assert.equal(health.status, 200);
+    assert.equal(health.headers.get("x-content-type-options"), "nosniff");
+    assert.equal(health.headers.get("x-powered-by"), null);
+    const healthJson = await health.json();
+    assert.equal(healthJson.status, true);
+
+    const badProxy = await fetch(
+      `${base}/api/v1/proxy-image?url=${encodeURIComponent(
+        "http://169.254.169.254/latest"
+      )}`
+    );
+    assert.equal(badProxy.status, 400);
+    const badProxyJson = await badProxy.json();
+    assert.equal(badProxyJson.message, "Disallowed image host");
+
+    const badPage = await fetch(`${base}/api/v1/completed?page=abc`);
+    assert.equal(badPage.status, 400);
+
+    const badLetter = await fetch(`${base}/api/v1/anime-list?letter=12`);
+    assert.equal(badLetter.status, 400);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("cacheMiddleware skips empty arrays and caches non-empty 200 responses", () => {
+  clearResponseCache();
+  const mw = cacheMiddleware(60);
+
+  let sent = [];
+  const makeRes = () => ({
+    statusCode: 200,
+    headers: {},
+    set(k, v) {
+      this.headers[k] = v;
+    },
+    status(c) {
+      this.statusCode = c;
+      return this;
+    },
+    json(body) {
+      sent.push(body);
+      return body;
+    },
+  });
+
+  // 1. Empty array should not be cached
+  const res1 = makeRes();
+  let nextCount = 0;
+  mw({ method: "GET", originalUrl: "/empty" }, res1, () => {
+    nextCount++;
+  });
+  res1.json({ status: true, message: "success", data: [] });
+  mw({ method: "GET", originalUrl: "/empty" }, makeRes(), () => {
+    nextCount++;
+  });
+  assert.equal(nextCount, 2);
+
+  // 2. Non-empty array should be cached
+  const res2 = makeRes();
+  mw({ method: "GET", originalUrl: "/ok" }, res2, () => {
+    nextCount++;
+  });
+  res2.json({ status: true, message: "success", data: [{ title: "X" }] });
+  mw({ method: "GET", originalUrl: "/ok" }, makeRes(), () => {
+    nextCount++;
+  });
+  assert.equal(nextCount, 3);
+  clearResponseCache();
+});

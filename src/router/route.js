@@ -4,8 +4,9 @@ const controller = require("../controller/animeController");
 
 const router = express.Router();
 
-// Root info endpoint
+// Info and health endpoints
 router.get("/", controller.getApiInfo);
+router.get("/health", controller.getHealth);
 
 // Dynamic endpoints (10 minutes cache)
 router.get("/api/v1/ongoing", cacheMiddleware(600), controller.getOngoing);
@@ -15,6 +16,11 @@ router.get("/api/v1/latest", cacheMiddleware(600), controller.getLatest);
 router.get("/api/v1/search/:query", cacheMiddleware(600), controller.getSearch);
 
 // Static / slower-changing endpoints (1 hour cache)
+router.get(
+  "/api/v1/recommendations",
+  cacheMiddleware(3600),
+  controller.getRecommendations
+);
 router.get("/api/v1/schedule", cacheMiddleware(3600), controller.getSchedule);
 router.get("/api/v1/anime-list", cacheMiddleware(3600), controller.getAnimeList);
 router.get("/api/v1/genres", cacheMiddleware(3600), controller.getGenres);

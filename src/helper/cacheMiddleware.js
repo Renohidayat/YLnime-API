@@ -59,4 +59,10 @@ function cacheMiddleware(durationInSeconds = 600) {
   };
 }
 
+function clearResponseCache() {
+  responseCache.clear();
+}
+
 module.exports = cacheMiddleware;
+module.exports.clearResponseCache = clearResponseCache;
+module.exports.hasEmptyPayload = hasEmptyPayload;

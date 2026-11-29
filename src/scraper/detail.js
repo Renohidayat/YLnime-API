@@ -72,6 +72,7 @@ async function scrapeDetail(slug) {
 
     const schema = extractTvSeriesSchema($);
     const thumb = extractPoster($, schema);
+    const status = $infoScope.find("span.fw-bold.fs-6").first().text().trim();
     const type = $infoScope
       .find("span.border.border-secondary.px-2.py-1")
       .first()
@@ -120,6 +121,7 @@ async function scrapeDetail(slug) {
       title,
       slug: cleanSlug,
       thumb,
+      status,
       type,
       year,
       synopsis,
