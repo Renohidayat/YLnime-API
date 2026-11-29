@@ -71,6 +71,44 @@ function getApiInfo(req, res) {
   }
 }
 
+function isPrivateOrLocalHost(hostname) {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (
+    host === "localhost" ||
+    host === "0.0.0.0" ||
+    host === "::1" ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal")
+  ) {
+    return true;
+  }
+
+  const ipv4Match = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4Match) {
+    const [, a, b] = ipv4Match.map(Number);
+    if (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168)
+    ) {
+      return true;
+    }
+  }
+
+  if (
+    host.startsWith("fc") ||
+    host.startsWith("fd") ||
+    host.startsWith("fe80:")
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
 async function proxyImage(req, res) {
   const imageUrl = (req.query.url || "").trim();
   if (!imageUrl) {
@@ -95,6 +133,14 @@ async function proxyImage(req, res) {
     });
   }
 
+  if (isPrivateOrLocalHost(parsedUrl.hostname)) {
+    return res.status(400).json({
+      status: false,
+      message: "Disallowed image host",
+      data: null,
+    });
+  }
+
   try {
     let lastError = null;
     for (let attempt = 1; attempt <= RETRY_CONFIG.maxRetries; attempt++) {
@@ -102,6 +148,8 @@ async function proxyImage(req, res) {
         const response = await axios.get(parsedUrl.toString(), {
           responseType: "stream",
           timeout: TIMEOUT,
+          maxRedirects: 3,
+          maxContentLength: 10 * 1024 * 1024,
           headers: {
             Referer: `${BASE_URL}/`,
             "User-Agent": USER_AGENT,
@@ -115,6 +163,7 @@ async function proxyImage(req, res) {
 
         if (response.status === 200 && contentType.startsWith("image/")) {
           res.set("Cache-Control", "public, max-age=604800, immutable");
+          res.set("X-Content-Type-Options", "nosniff");
           res.set("Content-Type", contentType);
           response.data.on("error", (streamErr) => {
             console.error("[proxyImage] Stream error:", streamErr.message);

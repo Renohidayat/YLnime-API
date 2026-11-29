@@ -1,9 +1,12 @@
 const BASE_URL = "https://ylnime.com";
 
+const IS_VERCEL = Boolean(process.env.VERCEL);
+
 const USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 
-const TIMEOUT = 10000;
+// Keep Vercel serverless execution safely inside the 10s Hobby timeout budget
+const TIMEOUT = IS_VERCEL ? 4500 : 10000;
 
 const DEFAULT_HEADERS = {
   "User-Agent": USER_AGENT,
@@ -14,7 +17,7 @@ const DEFAULT_HEADERS = {
 };
 
 const RETRY_CONFIG = {
-  maxRetries: 3,
+  maxRetries: IS_VERCEL ? 1 : 3,
   backoffMs: 200,
 };
 

@@ -43,6 +43,7 @@ async function scrapeEpisode(slug, episodeId, reso = "") {
       .text()
       .replace(/\s*-\s*YLnime$/i, "")
       .trim();
+    const bcText = $("#ylBcEp").text().trim();
     const tagTitle = $("title")
       .text()
       .replace(/^Nonton\s+/i, "")
@@ -51,7 +52,8 @@ async function scrapeEpisode(slug, episodeId, reso = "") {
 
     const title = h1Title || h3Title || tagTitle;
 
-    if (!h1Title && !h3Title) {
+    // Missing episodes on ylnime.com still render the series template with bare "Episode" breadcrumb
+    if ((!h1Title && !h3Title) || bcText === "Episode") {
       const err = new Error("Episode not found");
       err.statusCode = 404;
       throw err;
