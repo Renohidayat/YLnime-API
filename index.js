@@ -1,0 +1,41 @@
+const express = require("express");
+const cors = require("cors");
+const compression = require("compression");
+const route = require("./src/router/route");
+
+const app = express();
+
+app.use(cors());
+app.use(compression());
+app.use(route);
+
+// Global error handler
+app.use((err, req, res, next) => {
+  console.error("[GlobalError]", err.stack || err.message);
+  if (!res.headersSent) {
+    res.status(500).json({
+      status: false,
+      message: "Internal server error",
+      data: null,
+    });
+  }
+});
+
+// 404 fallback
+app.all("*", (req, res) => {
+  res.status(404).json({
+    status: false,
+    message: "Not Found",
+    data: null,
+  });
+});
+
+const port = process.env.SERVER_PORT || process.env.PORT || 8000;
+
+if (require.main === module) {
+  app.listen(port, "0.0.0.0", () => {
+    console.log(`YLnime API running on port ${port}`);
+  });
+}
+
+module.exports = app;

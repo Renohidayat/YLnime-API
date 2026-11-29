@@ -1,0 +1,20 @@
+{
+  "name": "ylnime-api",
+  "version": "1.0.0",
+  "description": "REST API scraper for ylnime.com",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "dependencies": {
+    "axios": "^1.21.1",
+    "cheerio": "^1.2.0",
+    "compression": "^1.8.2",
+    "cors": "^2.8.6",
+    "express": "^4.22.3"
+  }
+}

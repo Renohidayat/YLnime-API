@@ -1,0 +1,136 @@
+const cheerio = require("cheerio");
+const { fetchPage } = require("../helper/fetcher");
+const { extractQueryParam } = require("../helper/parser");
+const { BASE_URL } = require("../constant/config");
+
+function extractTvSeriesSchema($) {
+  let found = null;
+  $('script[type="application/ld+json"]').each((_, el) => {
+    if (found) return;
+    try {
+      const parsed = JSON.parse($(el).html() || "{}");
+      if (parsed && parsed["@type"] === "TVSeries") {
+        found = parsed;
+      }
+    } catch {
+      // Ignore malformed JSON-LD blocks
+    }
+  });
+  return found;
+}
+
+function extractPoster($, schema) {
+  const fluidSrc = ($("img.img-fluid").first().attr("src") || "").trim();
+  if (fluidSrc) return fluidSrc;
+
+  if (schema) {
+    const schemaImg = (schema.image || schema.thumbnailUrl || "").trim();
+    if (schemaImg) return schemaImg;
+  }
+
+  let matchedSrc = "";
+  $("img").each((_, el) => {
+    if (matchedSrc) return;
+    const alt = ($(el).attr("alt") || "").trim();
+    const cls = $(el).attr("class") || "";
+    const src = ($(el).attr("src") || "").trim();
+    if (
+      alt !== "Advertisement" &&
+      !cls.includes("card-img-top") &&
+      (src.includes("myanimelist") || src.includes("anilist"))
+    ) {
+      matchedSrc = src;
+    }
+  });
+
+  return matchedSrc;
+}
+
+/**
+ * Scrape anime series details from /?series={slug}
+ * @param {string} slug Series slug
+ * @returns {Promise<object>} Series detail object
+ */
+async function scrapeDetail(slug) {
+  const cleanSlug = (slug || "").trim();
+  if (!cleanSlug) {
+    const err = new Error("Series slug is required");
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const url = `${BASE_URL}/?series=${encodeURIComponent(cleanSlug)}`;
+  try {
+    const html = await fetchPage(url, 3600);
+    const $ = cheerio.load(html);
+
+    const $h1 = $("h1").first();
+    const title = $h1.text().trim();
+    const $infoScope = $h1.closest(".col-md-9").length
+      ? $h1.closest(".col-md-9")
+      : $("body");
+
+    const schema = extractTvSeriesSchema($);
+    const thumb = extractPoster($, schema);
+    const type = $infoScope
+      .find("span.border.border-secondary.px-2.py-1")
+      .first()
+      .text()
+      .trim();
+
+    let year = "";
+    $infoScope.find("span.text-muted.small").each((_, el) => {
+      if (year) return;
+      const txt = $(el).text().trim();
+      if (txt) year = txt;
+    });
+
+    const synopsis = $infoScope.find("p.text-light").first().text().trim();
+
+    const genres = [];
+    $infoScope.find('a[href*="search="]').each((_, el) => {
+      const g = $(el).text().replace(/,\s*$/, "").trim();
+      if (g && !genres.includes(g)) {
+        genres.push(g);
+      }
+    });
+
+    const episodes = [];
+    $('a[href*="episode="]').each((_, el) => {
+      const $ep = $(el);
+      const href = ($ep.attr("href") || "").trim();
+      const episode_id = extractQueryParam(href, "episode");
+      const episode_title =
+        $ep.find("span").first().text().trim() ||
+        $ep.clone().children("small").remove().end().text().trim();
+      const date = $ep.find("small.text-muted").first().text().trim();
+
+      if (episode_id && episode_title) {
+        episodes.push({ episode_title, episode_id, date });
+      }
+    });
+
+    if (!title && episodes.length === 0) {
+      const err = new Error("Anime series not found");
+      err.statusCode = 404;
+      throw err;
+    }
+
+    return {
+      title,
+      slug: cleanSlug,
+      thumb,
+      type,
+      year,
+      synopsis,
+      genres,
+      episode_count: episodes.length,
+      episodes,
+    };
+  } catch (error) {
+    console.error(`[scrapeDetail] ${url}:`, error.message);
+    throw error;
+  }
+}
+
+module.exports = { scrapeDetail };

@@ -1,0 +1,36 @@
+const express = require("express");
+const cacheMiddleware = require("../helper/cacheMiddleware");
+const controller = require("../controller/animeController");
+
+const router = express.Router();
+
+// Root info endpoint
+router.get("/", controller.getApiInfo);
+
+// Dynamic endpoints (10 minutes cache)
+router.get("/api/v1/ongoing", cacheMiddleware(600), controller.getOngoing);
+router.get("/api/v1/completed", cacheMiddleware(600), controller.getCompleted);
+router.get("/api/v1/movie", cacheMiddleware(600), controller.getMovie);
+router.get("/api/v1/latest", cacheMiddleware(600), controller.getLatest);
+router.get("/api/v1/search/:query", cacheMiddleware(600), controller.getSearch);
+
+// Static / slower-changing endpoints (1 hour cache)
+router.get("/api/v1/schedule", cacheMiddleware(3600), controller.getSchedule);
+router.get("/api/v1/anime-list", cacheMiddleware(3600), controller.getAnimeList);
+router.get("/api/v1/genres", cacheMiddleware(3600), controller.getGenres);
+router.get(
+  "/api/v1/genres/:genre",
+  cacheMiddleware(3600),
+  controller.getAnimeByGenre
+);
+router.get("/api/v1/detail/:slug", cacheMiddleware(3600), controller.getDetail);
+router.get(
+  "/api/v1/episode/:slug/:episodeId",
+  cacheMiddleware(3600),
+  controller.getEpisode
+);
+
+// Image proxy endpoint (sets 7-day Cache-Control header in handler)
+router.get("/api/v1/proxy-image", controller.proxyImage);
+
+module.exports = router;

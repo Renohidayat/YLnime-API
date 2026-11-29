@@ -1,0 +1,62 @@
+const { CACHE_MAX_SIZE } = require("../constant/config");
+
+const responseCache = new Map();
+
+function hasEmptyPayload(body) {
+  if (!body || body.status !== true) return true;
+  if (body.data === null || body.data === undefined) return true;
+  if (Array.isArray(body.data) && body.data.length === 0) return true;
+  if (
+    typeof body.data === "object" &&
+    !Array.isArray(body.data) &&
+    Object.keys(body.data).length === 0
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Express middleware to cache successful JSON GET responses in memory.
+ * @param {number} durationInSeconds Cache TTL in seconds
+ */
+function cacheMiddleware(durationInSeconds = 600) {
+  return (req, res, next) => {
+    if (req.method !== "GET") {
+      return next();
+    }
+
+    const key = `__express__${req.originalUrl || req.url}`;
+    const cachedEntry = responseCache.get(key);
+
+    if (cachedEntry && Date.now() < cachedEntry.expireAt) {
+      res.set("Cache-Control", `public, max-age=${durationInSeconds}`);
+      return res.status(200).json(cachedEntry.data);
+    }
+
+    const originalJson = res.json.bind(res);
+
+    res.json = function cachedJson(body) {
+      if (res.statusCode === 200 && !hasEmptyPayload(body)) {
+        if (responseCache.has(key)) {
+          responseCache.delete(key);
+        } else if (responseCache.size >= CACHE_MAX_SIZE) {
+          const oldestKey = responseCache.keys().next().value;
+          responseCache.delete(oldestKey);
+        }
+
+        responseCache.set(key, {
+          data: body,
+          expireAt: Date.now() + durationInSeconds * 1000,
+        });
+        res.set("Cache-Control", `public, max-age=${durationInSeconds}`);
+      }
+
+      return originalJson(body);
+    };
+
+    return next();
+  };
+}
+
+module.exports = cacheMiddleware;
