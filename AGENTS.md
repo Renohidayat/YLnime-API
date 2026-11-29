@@ -28,12 +28,11 @@
 ### DILARANG
 
 1. **Jangan install atau gunakan Puppeteer, Playwright, atau headless browser.** Semua halaman YLnime mengembalikan HTML lengkap via HTTP GET biasa. Headless browser menambah dependency besar tanpa manfaat.
-2. **Jangan coba mengekstrak URL video mentah** (`.mp4`, `.m3u8`) dari halaman streaming/episode. URL video di-encode di inline script dan berubah-ubah. API cukup menyediakan link halaman streaming/download YLnime.
-3. **Jangan coba melewati, mengakali, atau mem-bypass proteksi anti-bot** (Cloudflare challenge, CAPTCHA, rate limit). Jika terdeteksi, kembalikan error.
-4. **Jangan copy-paste selector dari `API-NIMEXX`** (otakudesu.blog). Struktur HTML YLnime 100% berbeda — beda CMS, beda tema, beda class CSS.
-5. **Jangan tambahkan database, ORM, atau persistensi data.** Proyek ini stateless, semua data di-fetch real-time dan di-cache di memory.
-6. **Jangan tambahkan autentikasi/API key** kecuali diminta secara eksplisit.
-7. **Jangan menambah dependency yang tidak perlu.** Stack inti: `express`, `axios`, `cheerio`, `cors`, `compression`. Itu saja untuk MVP.
+2. **Jangan coba melewati, mengakali, atau mem-bypass proteksi anti-bot** (Cloudflare challenge, CAPTCHA, rate limit). Jika terdeteksi, kembalikan error.
+3. **Jangan copy-paste selector dari `API-NIMEXX`** (otakudesu.blog). Struktur HTML YLnime 100% berbeda — beda CMS, beda tema, beda class CSS.
+4. **Jangan tambahkan database, ORM, atau persistensi data.** Proyek ini stateless, semua data di-fetch real-time dan di-cache di memory.
+5. **Jangan tambahkan autentikasi/API key** kecuali diminta secara eksplisit.
+6. **Jangan menambah dependency yang tidak perlu.** Stack inti: `express`, `axios`, `cheerio`, `cors`, `compression`. Itu saja untuk MVP.
 
 ---
 
@@ -236,7 +235,6 @@ module.exports = { getOngoing };
 | Memakai `/wp-admin/admin-ajax.php` | YLnime bukan WordPress. Tidak ada `admin-ajax.php` |
 | Memanggil `baseUrl + "/ongoing-anime/"` | YLnime memakai `/ongoing.php` |
 | Mengasumsikan pagination `/page/2/` di URL | YLnime tidak menggunakan pola pagination di URL path (belum terlihat di inspeksi). Jika ada pagination, cek query parameter di halaman |
-| Menulis regex untuk parse URL stream video dari inline script | Di luar scope. Jangan dilakukan |
 | Install `cloudscraper`, `puppeteer-core`, `chrome-aws-lambda` | Tidak diperlukan. YLnime tidak memakai Cloudflare. Axios cukup |
 | Menggabung semua scraper di 1 file 500+ baris | Pisahkan. 1 file per halaman |
 

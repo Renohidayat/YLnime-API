@@ -18,7 +18,11 @@ const {
 } = require("../src/helper/fetcher");
 const cacheMiddleware = require("../src/helper/cacheMiddleware");
 const { clearResponseCache } = require("../src/helper/cacheMiddleware");
-const { scrapeEpisode } = require("../src/scraper/episode");
+const {
+  scrapeEpisode,
+  decodeYlStreamLink,
+  classifyStreamType,
+} = require("../src/scraper/episode");
 const { scrapeDetail } = require("../src/scraper/detail");
 const { isPrivateOrLocalHost } = require("../src/controller/animeController");
 const { BASE_URL } = require("../src/constant/config");
@@ -283,4 +287,68 @@ test("cacheMiddleware skips empty arrays and caches non-empty 200 responses", ()
   });
   assert.equal(nextCount, 3);
   clearResponseCache();
+});
+
+test("scrapeEpisode decodes ylBuka direct streams per resolution cleanly", async () => {
+  clearFetchCache();
+  const originalGet = axios.get;
+  const encodeYl = (raw) =>
+    "~" + Buffer.from(raw.split("").reverse().join(""), "utf8").toString("base64");
+
+  try {
+    const mp4720a = encodeYl("https://s3.animeverse.id/ep1-720a.mp4");
+    const mp4720b = encodeYl("https://s3.animeverse.id/ep1-720b.mp4");
+    const mp4360 = encodeYl("https://sjkt.animekita.org/ro/ep1-360");
+    const pd360 = encodeYl("https://pixeldrain.com/api/file/abc123?download");
+
+    axios.get = async (url) => {
+      if (url.includes("reso=360p")) {
+        return {
+          status: 200,
+          data: `
+            <html><head><title>Nonton Demo Episode 1</title></head><body>
+              <ol class="breadcrumb"><li><a href="index.php?series=demo">Demo</a></li><li id="ylBcEp">Episode 1</li></ol>
+              <h3 id="ylJudulEp">Demo Episode 1 - YLnime</h3>
+              <a class="yl-reso-btn active" href="?series=demo&episode=ep-1&reso=360p">360p</a>
+              <a class="yl-reso-btn" href="?series=demo&episode=ep-1&reso=720p">720p</a>
+              <script>const streams = ylBuka([{"reso":"360p","link":"${pd360}"},{"reso":"360p","link":"${mp4360}"}]);</script>
+              ${" ".repeat(120)}
+            </body></html>
+          `,
+        };
+      }
+      return {
+        status: 200,
+        data: `
+          <html><head><title>Nonton Demo Episode 1</title></head><body>
+            <ol class="breadcrumb"><li><a href="index.php?series=demo">Demo</a></li><li id="ylBcEp">Episode 1</li></ol>
+            <h3 id="ylJudulEp">Demo Episode 1 - YLnime</h3>
+            <a class="yl-reso-btn" href="?series=demo&episode=ep-1&reso=360p">360p</a>
+            <a class="yl-reso-btn active" href="?series=demo&episode=ep-1&reso=720p">720p</a>
+            <script>const streams = ylBuka([{"reso":"720p","link":"${mp4720a}"},{"reso":"720p","link":"${mp4720b}"}]);</script>
+            ${" ".repeat(120)}
+          </body></html>
+        `,
+      };
+    };
+
+    assert.equal(decodeYlStreamLink(mp4720a), "https://s3.animeverse.id/ep1-720a.mp4");
+    assert.equal(classifyStreamType("https://sjkt.animekita.org/ro/123"), "mp4");
+    assert.equal(classifyStreamType("https://cdn.test/video.m3u8?token=x"), "hls");
+
+    const ep = await scrapeEpisode("demo", "ep-1");
+    assert.equal(ep.has_direct_stream, true);
+    assert.equal(ep.preferred_stream.quality, "720p");
+    assert.equal(ep.preferred_stream.type, "mp4");
+    assert.equal(ep.video_sources["720p"].length, 2);
+    assert.equal(ep.video_sources["720p"][0].server, "Server Utama (s3) #1");
+    assert.equal(ep.video_sources["720p"][1].server, "Server Utama (s3) #2");
+    assert.equal(ep.video_sources["360p"][0].type, "mp4");
+    assert.equal(ep.video_sources["360p"][0].direct, true);
+    assert.equal(ep.video_sources["360p"][1].type, "pixeldrain");
+    assert.equal(ep.video_sources["360p"][1].url, "https://pixeldrain.com/u/abc123");
+  } finally {
+    axios.get = originalGet;
+    clearFetchCache();
+  }
 });

@@ -9,8 +9,147 @@ function extractQualityFromTextOrHref(text, href) {
   return match ? match[1].toLowerCase() : "default";
 }
 
+function decodeYlStreamLink(raw) {
+  const value = typeof raw === "string" ? raw.trim() : "";
+  if (!value) return "";
+  if (value.startsWith("~")) {
+    try {
+      const decoded = Buffer.from(value.slice(1), "base64").toString("utf8");
+      return decoded.split("").reverse().join("").trim();
+    } catch {
+      return "";
+    }
+  }
+  return value;
+}
+
+function classifyStreamType(url) {
+  const clean = (url || "").toLowerCase().split("?")[0];
+  if (clean.includes("pixeldrain.com")) return "pixeldrain";
+  if (clean.endsWith(".m3u8") || clean.includes(".m3u8")) return "hls";
+  if (
+    clean.endsWith(".mp4") ||
+    clean.includes(".mp4") ||
+    (clean.includes("/ro/") &&
+      (clean.includes("animekita.org") || clean.includes("animeverse.id")))
+  ) {
+    return "mp4";
+  }
+  return "iframe";
+}
+
+function inferServerName(url, index) {
+  const lower = (url || "").toLowerCase();
+  if (lower.includes("pixeldrain.com")) return "Pixeldrain";
+  if (lower.includes("animeverse.id") || lower.includes("animekita.org")) {
+    try {
+      const hostPrefix = new URL(url).hostname.split(".")[0];
+      return hostPrefix ? `Server Utama (${hostPrefix})` : "Server Utama";
+    } catch {
+      return "Server Utama";
+    }
+  }
+  if (lower.includes("streamtape")) return "StreamTape";
+  if (lower.includes("mp4upload")) return "MP4Upload";
+  if (lower.includes("doodstream") || lower.includes("dood.")) return "DoodStream";
+  if (lower.includes("filemoon")) return "FileMoon";
+  if (lower.includes("streamwish")) return "StreamWish";
+  if (lower.includes("vidhide")) return "VidHide";
+  if (lower.includes("krakenfiles")) return "KrakenFiles";
+  if (lower.includes("gofile.io")) return "GoFile";
+  if (lower.includes("mega.nz")) return "MEGA";
+
+  try {
+    const host = new URL(url).hostname.replace(/^www\./, "");
+    const parts = host.split(".");
+    if (parts.length >= 2) {
+      const name = parts[parts.length - 2];
+      return name.charAt(0).toUpperCase() + name.slice(1);
+    }
+  } catch {
+    // Fallback below
+  }
+  return `Server ${index + 1}`;
+}
+
+function normalizePixeldrainUrl(url) {
+  if (!url.toLowerCase().includes("pixeldrain.com")) return url;
+  if (url.includes("/api/file/")) {
+    const fileId = url.split("/api/file/")[1].split("?")[0].split("/")[0];
+    return fileId ? `https://pixeldrain.com/u/${fileId}` : url;
+  }
+  return url;
+}
+
+function sortSourcesByPlayability(sources) {
+  const rank = { mp4: 0, hls: 1, iframe: 2, pixeldrain: 3 };
+  return [...sources].sort((a, b) => (rank[a.type] ?? 9) - (rank[b.type] ?? 9));
+}
+
+function disambiguateServerNames(sources) {
+  const counts = {};
+  for (const s of sources) {
+    counts[s.server] = (counts[s.server] || 0) + 1;
+  }
+  const seen = {};
+  return sources.map((s) => {
+    if (counts[s.server] <= 1) return s;
+    seen[s.server] = (seen[s.server] || 0) + 1;
+    return { ...s, server: `${s.server} #${seen[s.server]}` };
+  });
+}
+
+function extractInlineStreams($, fallbackQuality, watchUrl) {
+  const seenUrls = new Set();
+  const sources = [];
+
+  $("script").each((_, el) => {
+    const scriptText = $(el).html() || "";
+    if (!scriptText.includes("ylBuka(")) return;
+
+    const match = scriptText.match(/ylBuka\s*\(\s*(\[[\s\S]*?\])\s*\)/);
+    if (!match) return;
+
+    try {
+      const rawList = JSON.parse(match[1]);
+      if (!Array.isArray(rawList)) return;
+
+      rawList.forEach((item, idx) => {
+        const decodedUrl = decodeYlStreamLink(item?.link);
+        if (!/^https?:\/\//i.test(decodedUrl)) return;
+
+        const type = classifyStreamType(decodedUrl);
+        const normalizedUrl =
+          type === "pixeldrain" ? normalizePixeldrainUrl(decodedUrl) : decodedUrl;
+
+        if (seenUrls.has(normalizedUrl)) return;
+        seenUrls.add(normalizedUrl);
+
+        const quality = (item?.reso || fallbackQuality || "default")
+          .toString()
+          .trim()
+          .toLowerCase();
+
+        sources.push({
+          server: inferServerName(normalizedUrl, idx),
+          quality,
+          type,
+          direct: type === "mp4" || type === "hls",
+          url: normalizedUrl,
+          watch_url: watchUrl,
+        });
+      });
+    } catch {
+      // Ignore malformed inline script blocks
+    }
+  });
+
+  return disambiguateServerNames(sortSourcesByPlayability(sources));
+}
+
 /**
- * Scrape episode info, resolution options, streaming/download links, and episode nav
+ * Scrape episode info, resolution options, streaming/download links,
+ * decoded video sources per resolution, and episode nav
  * from /?series={slug}&episode={episodeId}
  * @param {string} slug Series slug
  * @param {string} episodeId Episode identifier
@@ -107,6 +246,51 @@ async function scrapeEpisode(slug, episodeId, reso = "") {
       }
     }
 
+    const video_sources = {};
+    const primaryQuality = cleanReso || active_resolution || "default";
+    const primaryWatchUrl =
+      resolutionWatchUrls[primaryQuality] || streaming_links[primaryQuality] || url;
+    const primarySources = extractInlineStreams($, primaryQuality, primaryWatchUrl);
+    for (const source of primarySources) {
+      const qKey = source.quality || primaryQuality;
+      if (!video_sources[qKey]) video_sources[qKey] = [];
+      video_sources[qKey].push(source);
+    }
+
+    // When requesting the episode without pinning ?reso=, gather direct streams for all resolutions in parallel
+    if (!cleanReso && resolutions.length > 0) {
+      const remainingQualities = resolutions.filter(
+        (q) => !video_sources[q] && resolutionWatchUrls[q]
+      );
+      const settled = await Promise.allSettled(
+        remainingQualities.map(async (q) => {
+          const watchUrl = resolutionWatchUrls[q];
+          const resHtml = await fetchPage(watchUrl, 3600);
+          const $q = cheerio.load(resHtml);
+          return {
+            quality: q,
+            sources: extractInlineStreams($q, q, watchUrl),
+          };
+        })
+      );
+
+      for (const entry of settled) {
+        if (entry.status === "fulfilled" && entry.value.sources.length > 0) {
+          video_sources[entry.value.quality] = entry.value.sources;
+        }
+      }
+    }
+
+    let preferred_stream = null;
+    for (const q of [cleanReso, "720p", "480p", "360p", "1080p", active_resolution, "default"]) {
+      if (!q || !Array.isArray(video_sources[q])) continue;
+      const direct = video_sources[q].find((s) => s.direct);
+      if (direct) {
+        preferred_stream = direct;
+        break;
+      }
+    }
+
     const download_links = {};
     $('a[href*="/download/"]').each((_, el) => {
       const href = ($(el).attr("href") || "").trim();
@@ -157,6 +341,9 @@ async function scrapeEpisode(slug, episodeId, reso = "") {
       watch_url: url,
       active_resolution,
       resolutions,
+      has_direct_stream: Boolean(preferred_stream),
+      preferred_stream,
+      video_sources,
       streaming_links,
       download_links,
       navigation: {
@@ -171,4 +358,9 @@ async function scrapeEpisode(slug, episodeId, reso = "") {
   }
 }
 
-module.exports = { scrapeEpisode };
+module.exports = {
+  scrapeEpisode,
+  decodeYlStreamLink,
+  classifyStreamType,
+  extractInlineStreams,
+};
