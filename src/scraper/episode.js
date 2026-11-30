@@ -277,42 +277,73 @@ async function scrapeEpisode(slug, episodeId, reso = "") {
 
     // When requesting the episode without pinning ?reso=, gather direct streams within a safe timeout budget
     const elapsedMs = Date.now() - startedAt;
-    const maxTotalMs = IS_VERCEL ? 7200 : 18000;
-    const softBudgetMs = Math.min(IS_VERCEL ? 2500 : 8000, maxTotalMs - elapsedMs);
+    const maxTotalMs = IS_VERCEL ? 8500 : 18000;
+    const softBudgetMs = Math.min(IS_VERCEL ? 4500 : 8000, maxTotalMs - elapsedMs);
+    const unavailableResolutions = new Set();
+
     if (!cleanReso && resolutions.length > 0 && softBudgetMs > 300) {
       const remainingQualities = resolutions.filter(
         (q) => !video_sources[q] && resolutionWatchUrls[q]
       );
       if (remainingQualities.length > 0) {
+        const collected = new Map();
+        const tasks = remainingQualities.map(async (q) => {
+          const watchUrl = resolutionWatchUrls[q];
+          const resHtml = await fetchPage(watchUrl, 3600);
+          const $q = cheerio.load(resHtml);
+          if ($q("#ylBcEp").text().trim() === "Episode") {
+            evictFetchCache(watchUrl);
+            return;
+          }
+          const actualResolution = $q("a.yl-reso-btn.active")
+            .first()
+            .text()
+            .trim()
+            .toLowerCase();
+          const sources = extractInlineStreams(
+            $q,
+            actualResolution || q,
+            watchUrl
+          );
+          if (sources.length > 0) {
+            collected.set(q, { actualResolution, sources });
+          }
+        });
+
         let budgetTimer = null;
-        const settledPromise = Promise.allSettled(
-          remainingQualities.map(async (q) => {
-            const watchUrl = resolutionWatchUrls[q];
-            const resHtml = await fetchPage(watchUrl, 3600);
-            const $q = cheerio.load(resHtml);
-            if ($q("#ylBcEp").text().trim() === "Episode") {
-              evictFetchCache(watchUrl);
-              return { quality: q, sources: [] };
-            }
-            return {
-              quality: q,
-              sources: extractInlineStreams($q, q, watchUrl),
-            };
-          })
-        );
         const deadlinePromise = new Promise((resolve) => {
-          budgetTimer = setTimeout(() => resolve([]), softBudgetMs);
+          budgetTimer = setTimeout(resolve, softBudgetMs);
         });
 
         try {
-          const settled = await Promise.race([settledPromise, deadlinePromise]);
-          for (const entry of settled) {
-            if (entry.status === "fulfilled" && entry.value.sources.length > 0) {
-              video_sources[entry.value.quality] = entry.value.sources;
-            }
-          }
+          await Promise.race([Promise.allSettled(tasks), deadlinePromise]);
         } finally {
           if (budgetTimer) clearTimeout(budgetTimer);
+        }
+
+        for (const [requestedQ, entry] of collected.entries()) {
+          const resolvedQ =
+            entry.actualResolution ||
+            entry.sources[0]?.quality ||
+            requestedQ;
+          if (resolvedQ && resolvedQ !== requestedQ && resolutions.includes(resolvedQ)) {
+            // Upstream served an existing fallback resolution (e.g. 1080p -> 720p)
+            unavailableResolutions.add(requestedQ);
+            if (!video_sources[resolvedQ]) {
+              video_sources[resolvedQ] = entry.sources;
+            }
+          } else {
+            video_sources[requestedQ] = entry.sources;
+          }
+        }
+      }
+    }
+
+    if (unavailableResolutions.size > 0) {
+      for (let i = resolutions.length - 1; i >= 0; i--) {
+        if (unavailableResolutions.has(resolutions[i])) {
+          const removed = resolutions.splice(i, 1)[0];
+          delete streaming_links[removed];
         }
       }
     }

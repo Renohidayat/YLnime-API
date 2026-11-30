@@ -499,3 +499,58 @@ test("createRateLimiter throttles burst IP requests with 429 and cacheMiddleware
   assert.ok(String(res.headers["Cache-Control"]).includes("stale-while-revalidate=1200"));
   clearResponseCache();
 });
+
+test("scrapeEpisode filters fake fallback resolutions like 1080p -> 720p", async () => {
+  clearFetchCache();
+  const originalGet = axios.get;
+  const encodeYl = (raw) =>
+    "~" + Buffer.from(raw.split("").reverse().join(""), "utf8").toString("base64");
+
+  try {
+    const mp4720 = encodeYl("https://s3.animeverse.id/ro/ep-720.mp4");
+    const mp4480 = encodeYl("https://s3.animeverse.id/ro/ep-480.mp4");
+
+    axios.get = async (url) => {
+      if (url.includes("reso=480p")) {
+        return {
+          status: 200,
+          data: `
+            <html><head><title>Nonton Fallback Demo Episode 1</title></head><body>
+              <ol class="breadcrumb"><li><a href="index.php?series=fb-demo">FB Demo</a></li><li id="ylBcEp">Episode 1</li></ol>
+              <h3 id="ylJudulEp">FB Demo Episode 1 - YLnime</h3>
+              <a class="yl-reso-btn active" href="?series=fb-demo&episode=ep-1&reso=480p">480p</a>
+              <a class="yl-reso-btn" href="?series=fb-demo&episode=ep-1&reso=720p">720p</a>
+              <a class="yl-reso-btn" href="?series=fb-demo&episode=ep-1&reso=1080p">1080p</a>
+              <script>const streams = ylBuka([{"reso":"480p","link":"${mp4480}"}]);</script>
+              ${" ".repeat(120)}
+            </body></html>
+          `,
+        };
+      }
+      // Both default and ?reso=1080p serve 720p when 1080p is unavailable
+      return {
+        status: 200,
+        data: `
+          <html><head><title>Nonton Fallback Demo Episode 1</title></head><body>
+            <ol class="breadcrumb"><li><a href="index.php?series=fb-demo">FB Demo</a></li><li id="ylBcEp">Episode 1</li></ol>
+            <h3 id="ylJudulEp">FB Demo Episode 1 - YLnime</h3>
+            <a class="yl-reso-btn" href="?series=fb-demo&episode=ep-1&reso=480p">480p</a>
+            <a class="yl-reso-btn active" href="?series=fb-demo&episode=ep-1&reso=720p">720p</a>
+            <a class="yl-reso-btn" href="?series=fb-demo&episode=ep-1&reso=1080p">1080p</a>
+            <script>const streams = ylBuka([{"reso":"720p","link":"${mp4720}"}]);</script>
+            ${" ".repeat(120)}
+          </body></html>
+        `,
+      };
+    };
+
+    const ep = await scrapeEpisode("fb-demo", "ep-1");
+    assert.deepEqual(ep.resolutions, ["480p", "720p"]);
+    assert.equal(ep.video_sources["1080p"], undefined);
+    assert.equal(ep.video_sources["720p"].length, 1);
+    assert.equal(ep.video_sources["480p"].length, 1);
+  } finally {
+    axios.get = originalGet;
+    clearFetchCache();
+  }
+});
