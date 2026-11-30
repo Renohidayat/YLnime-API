@@ -2,16 +2,20 @@ const express = require("express");
 const cors = require("cors");
 const compression = require("compression");
 const route = require("./src/router/route");
+const { createRateLimiter } = require("./src/helper/rateLimiter");
 
 const app = express();
 
+app.set("trust proxy", 1);
 app.disable("x-powered-by");
 app.use(cors());
 app.use(compression());
 app.use((req, res, next) => {
   res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Referrer-Policy", "no-referrer");
   next();
 });
+app.use(createRateLimiter());
 app.use(route);
 
 // Global error handler

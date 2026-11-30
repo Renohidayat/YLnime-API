@@ -29,8 +29,12 @@ function cacheMiddleware(durationInSeconds = 600) {
     const key = `__express__${req.originalUrl || req.url}`;
     const cachedEntry = responseCache.get(key);
 
+    const edgeTtl = Math.max(60, Math.floor(durationInSeconds));
+    const swrTtl = Math.min(86400, edgeTtl * 2);
+    const cacheControlValue = `public, max-age=${edgeTtl}, s-maxage=${edgeTtl}, stale-while-revalidate=${swrTtl}`;
+
     if (cachedEntry && Date.now() < cachedEntry.expireAt) {
-      res.set("Cache-Control", `public, max-age=${durationInSeconds}`);
+      res.set("Cache-Control", cacheControlValue);
       return res.status(200).json(cachedEntry.data);
     }
 
@@ -49,7 +53,7 @@ function cacheMiddleware(durationInSeconds = 600) {
           data: body,
           expireAt: Date.now() + durationInSeconds * 1000,
         });
-        res.set("Cache-Control", `public, max-age=${durationInSeconds}`);
+        res.set("Cache-Control", cacheControlValue);
       }
 
       return originalJson(body);

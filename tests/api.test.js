@@ -25,6 +25,7 @@ const {
 } = require("../src/scraper/episode");
 const { scrapeDetail } = require("../src/scraper/detail");
 const { isPrivateOrLocalHost } = require("../src/controller/animeController");
+const { createRateLimiter } = require("../src/helper/rateLimiter");
 const { BASE_URL } = require("../src/constant/config");
 const app = require("../index");
 
@@ -451,4 +452,50 @@ test("scrapeEpisode and scrapeDetail evict transient fallback HTML instead of po
     axios.get = originalGet;
     clearFetchCache();
   }
+});
+
+test("createRateLimiter throttles burst IP requests with 429 and cacheMiddleware sets edge s-maxage", () => {
+  const limiter = createRateLimiter({ windowMs: 60000, maxRequests: 2 });
+  const makeReq = (ip, path = "/api/v1/ongoing") => ({
+    path,
+    headers: { "x-forwarded-for": ip },
+  });
+  const makeRes = () => {
+    const out = { statusCode: 200, headers: {}, body: null };
+    out.setHeader = (k, v) => {
+      out.headers[k] = v;
+    };
+    out.set = out.setHeader;
+    out.status = (c) => {
+      out.statusCode = c;
+      return out;
+    };
+    out.json = (b) => {
+      out.body = b;
+      return out;
+    };
+    return out;
+  };
+
+  let passed = 0;
+  limiter(makeReq("203.0.113.10"), makeRes(), () => passed++);
+  limiter(makeReq("203.0.113.10"), makeRes(), () => passed++);
+  const blockedRes = makeRes();
+  limiter(makeReq("203.0.113.10"), blockedRes, () => passed++);
+  assert.equal(passed, 2);
+  assert.equal(blockedRes.statusCode, 429);
+  assert.ok(blockedRes.headers["Retry-After"]);
+
+  // /health bypasses rate limit
+  limiter(makeReq("203.0.113.10", "/health"), makeRes(), () => passed++);
+  assert.equal(passed, 3);
+
+  clearResponseCache();
+  const mw = cacheMiddleware(600);
+  const res = makeRes();
+  mw({ method: "GET", originalUrl: "/edge-check" }, res, () => {});
+  res.json({ status: true, message: "success", data: [{ title: "Test" }] });
+  assert.ok(String(res.headers["Cache-Control"]).includes("s-maxage=600"));
+  assert.ok(String(res.headers["Cache-Control"]).includes("stale-while-revalidate=1200"));
+  clearResponseCache();
 });
