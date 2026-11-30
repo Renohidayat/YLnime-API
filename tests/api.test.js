@@ -352,3 +352,103 @@ test("scrapeEpisode decodes ylBuka direct streams per resolution cleanly", async
     clearFetchCache();
   }
 });
+
+test("scrapeEpisode and scrapeDetail evict transient fallback HTML instead of poisoning 404 cache", async () => {
+  clearFetchCache();
+  const originalGet = axios.get;
+  const encodeYl = (raw) =>
+    "~" + Buffer.from(raw.split("").reverse().join(""), "utf8").toString("base64");
+
+  try {
+    let epCalls = 0;
+    let detailCalls = 0;
+    const mp4Url = encodeYl("https://s3.animeverse.id/recovered-480.mp4");
+
+    axios.get = async (url) => {
+      if (url.includes("episode=given-ep9")) {
+        epCalls++;
+        if (epCalls === 1) {
+          return {
+            status: 200,
+            data: `<html><body><ol class="breadcrumb"><li id="ylBcEp">Episode</li></ol>${" ".repeat(
+              120
+            )}</body></html>`,
+          };
+        }
+        return {
+          status: 200,
+          data: `
+            <html><head><title>Nonton Given Episode 9</title></head><body>
+              <ol class="breadcrumb"><li><a href="index.php?series=given">Given</a></li><li id="ylBcEp">Episode 9</li></ol>
+              <h3 id="ylJudulEp">Given Episode 9 - YLnime</h3>
+              <a class="yl-reso-btn active" href="?series=given&episode=given-ep9&reso=480p">480p</a>
+              <script>const streams = ylBuka([{"reso":"480p","link":"${mp4Url}"}]);</script>
+              ${" ".repeat(120)}
+            </body></html>
+          `,
+        };
+      }
+
+      if (url.includes("episode=missing-ep")) {
+        return {
+          status: 200,
+          data: `<html><body><ol class="breadcrumb"><li id="ylBcEp">Episode</li></ol>${" ".repeat(
+            120
+          )}</body></html>`,
+        };
+      }
+
+      if (url.includes("series=given-detail")) {
+        detailCalls++;
+        if (detailCalls === 1) {
+          return {
+            status: 200,
+            data: `<html><body><div>Empty shell</div>${" ".repeat(120)}</body></html>`,
+          };
+        }
+        return {
+          status: 200,
+          data: `
+            <html><body>
+              <div class="col-md-9"><h1>Given</h1></div>
+              <a href="?series=given-detail&episode=ep-1"><span>Episode 1</span><small class="text-muted">Today</small></a>
+              ${" ".repeat(120)}
+            </body></html>
+          `,
+        };
+      }
+
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const recoveredEp = await scrapeEpisode("given", "given-ep9", "480p");
+    assert.equal(epCalls, 2);
+    assert.equal(recoveredEp.title, "Given Episode 9");
+    assert.equal(recoveredEp.video_sources["480p"][0].direct, true);
+
+    await assert.rejects(
+      () => scrapeEpisode("given", "missing-ep", "480p"),
+      (err) => err.statusCode === 404
+    );
+    // Ensure a second call hits upstream again rather than returning a poisoned cache entry
+    let secondMissingHit = 0;
+    const prevMock = axios.get;
+    axios.get = async (url) => {
+      if (url.includes("episode=missing-ep")) secondMissingHit++;
+      return prevMock(url);
+    };
+    await assert.rejects(
+      () => scrapeEpisode("given", "missing-ep", "480p"),
+      (err) => err.statusCode === 404
+    );
+    assert.equal(secondMissingHit, 2);
+
+    const recoveredDetail = await scrapeDetail("given-detail");
+    assert.equal(detailCalls, 2);
+    assert.equal(recoveredDetail.title, "Given");
+    assert.equal(recoveredDetail.episode_count, 1);
+  } finally {
+    axios.get = originalGet;
+    clearFetchCache();
+  }
+});

@@ -1,7 +1,7 @@
 const cheerio = require("cheerio");
-const { fetchPage } = require("../helper/fetcher");
+const { fetchPage, evictFetchCache } = require("../helper/fetcher");
 const { extractQueryParam, toAbsoluteUrl } = require("../helper/parser");
-const { BASE_URL } = require("../constant/config");
+const { BASE_URL, IS_VERCEL } = require("../constant/config");
 
 function extractQualityFromTextOrHref(text, href) {
   const combined = `${href || ""} ${text || ""}`;
@@ -173,6 +173,7 @@ async function scrapeEpisode(slug, episodeId, reso = "") {
     throw err;
   }
 
+  const startedAt = Date.now();
   let url = `${BASE_URL}/?series=${encodeURIComponent(
     cleanSlug
   )}&episode=${encodeURIComponent(cleanEpisodeId)}`;
@@ -181,29 +182,46 @@ async function scrapeEpisode(slug, episodeId, reso = "") {
   }
 
   try {
-    const html = await fetchPage(url, 3600);
-    const $ = cheerio.load(html);
+    const parseMeta = (rawHtml) => {
+      const $doc = cheerio.load(rawHtml);
+      const h1Title = $doc("h1").first().text().trim();
+      const h3Title = $doc("#ylJudulEp")
+        .text()
+        .replace(/\s*-\s*YLnime$/i, "")
+        .trim();
+      const episode_label = $doc("#ylBcEp").text().trim();
+      const tagTitle = $doc("title")
+        .text()
+        .replace(/^Nonton\s+/i, "")
+        .replace(/\s+Sub Indo.*$/i, "")
+        .trim();
+      const isMissing = (!h1Title && !h3Title) || episode_label === "Episode";
+      return {
+        $: $doc,
+        title: h1Title || h3Title || tagTitle,
+        episode_label,
+        isMissing,
+      };
+    };
 
-    const h1Title = $("h1").first().text().trim();
-    const h3Title = $("#ylJudulEp")
-      .text()
-      .replace(/\s*-\s*YLnime$/i, "")
-      .trim();
-    const episode_label = $("#ylBcEp").text().trim();
-    const tagTitle = $("title")
-      .text()
-      .replace(/^Nonton\s+/i, "")
-      .replace(/\s+Sub Indo.*$/i, "")
-      .trim();
+    let html = await fetchPage(url, 3600);
+    let parsed = parseMeta(html);
 
-    const title = h1Title || h3Title || tagTitle;
-
-    // Missing episodes on ylnime.com still render the series template with bare "Episode" breadcrumb
-    if ((!h1Title && !h3Title) || episode_label === "Episode") {
-      const err = new Error("Episode not found");
-      err.statusCode = 404;
-      throw err;
+    // Retry fresh once if transient/fallback HTML came from cache or upstream burst,
+    // and never leave missing/invalid HTML poisoned in the in-memory fetch cache.
+    if (parsed.isMissing) {
+      evictFetchCache(url);
+      html = await fetchPage(url, 3600, { forceRefresh: true });
+      parsed = parseMeta(html);
+      if (parsed.isMissing) {
+        evictFetchCache(url);
+        const err = new Error("Episode not found");
+        err.statusCode = 404;
+        throw err;
+      }
     }
+
+    const { $, title, episode_label } = parsed;
 
     const series_title = $('ol.breadcrumb a[href*="series="]')
       .first()
@@ -257,26 +275,44 @@ async function scrapeEpisode(slug, episodeId, reso = "") {
       video_sources[qKey].push(source);
     }
 
-    // When requesting the episode without pinning ?reso=, gather direct streams for all resolutions in parallel
-    if (!cleanReso && resolutions.length > 0) {
+    // When requesting the episode without pinning ?reso=, gather direct streams within a safe timeout budget
+    const elapsedMs = Date.now() - startedAt;
+    const maxTotalMs = IS_VERCEL ? 7200 : 18000;
+    const softBudgetMs = Math.min(IS_VERCEL ? 2500 : 8000, maxTotalMs - elapsedMs);
+    if (!cleanReso && resolutions.length > 0 && softBudgetMs > 300) {
       const remainingQualities = resolutions.filter(
         (q) => !video_sources[q] && resolutionWatchUrls[q]
       );
-      const settled = await Promise.allSettled(
-        remainingQualities.map(async (q) => {
-          const watchUrl = resolutionWatchUrls[q];
-          const resHtml = await fetchPage(watchUrl, 3600);
-          const $q = cheerio.load(resHtml);
-          return {
-            quality: q,
-            sources: extractInlineStreams($q, q, watchUrl),
-          };
-        })
-      );
+      if (remainingQualities.length > 0) {
+        let budgetTimer = null;
+        const settledPromise = Promise.allSettled(
+          remainingQualities.map(async (q) => {
+            const watchUrl = resolutionWatchUrls[q];
+            const resHtml = await fetchPage(watchUrl, 3600);
+            const $q = cheerio.load(resHtml);
+            if ($q("#ylBcEp").text().trim() === "Episode") {
+              evictFetchCache(watchUrl);
+              return { quality: q, sources: [] };
+            }
+            return {
+              quality: q,
+              sources: extractInlineStreams($q, q, watchUrl),
+            };
+          })
+        );
+        const deadlinePromise = new Promise((resolve) => {
+          budgetTimer = setTimeout(() => resolve([]), softBudgetMs);
+        });
 
-      for (const entry of settled) {
-        if (entry.status === "fulfilled" && entry.value.sources.length > 0) {
-          video_sources[entry.value.quality] = entry.value.sources;
+        try {
+          const settled = await Promise.race([settledPromise, deadlinePromise]);
+          for (const entry of settled) {
+            if (entry.status === "fulfilled" && entry.value.sources.length > 0) {
+              video_sources[entry.value.quality] = entry.value.sources;
+            }
+          }
+        } finally {
+          if (budgetTimer) clearTimeout(budgetTimer);
         }
       }
     }

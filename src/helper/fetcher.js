@@ -146,14 +146,15 @@ async function performFetchWithRetry(url, ttlSeconds, cached) {
  * @param {number} ttlSeconds Cache TTL in seconds
  * @returns {Promise<string>} HTML content
  */
-async function fetchPage(url, ttlSeconds = 600) {
-  const cached = getCached(url);
+async function fetchPage(url, ttlSeconds = 600, options = {}) {
+  const forceRefresh = Boolean(options && options.forceRefresh);
+  const cached = forceRefresh ? null : getCached(url);
   if (cached && cached.isFresh) {
     return cached.html;
   }
 
   // Coalesce concurrent requests for the same URL to protect upstream rate limits
-  if (inFlight.has(url)) {
+  if (!forceRefresh && inFlight.has(url)) {
     return inFlight.get(url);
   }
 
@@ -165,6 +166,10 @@ async function fetchPage(url, ttlSeconds = 600) {
   return promise;
 }
 
+function evictFetchCache(url) {
+  cache.delete(url);
+}
+
 function clearFetchCache() {
   cache.clear();
   inFlight.clear();
@@ -172,6 +177,7 @@ function clearFetchCache() {
 
 module.exports = {
   fetchPage,
+  evictFetchCache,
   clearFetchCache,
   isCloudflareChallenge,
 };
