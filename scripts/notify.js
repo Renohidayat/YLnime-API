@@ -294,7 +294,7 @@ function buildFcmMessage(update) {
 /**
  * Write in-app notifications into users/{uid}/notifications for favorited users.
  */
-async function writeFavoriteInAppNotifications(admin, db, update, dryRun) {
+async function writeFavoriteInAppNotifications(FieldValue, db, update, dryRun) {
   const slugVariants = update.slug.endsWith("/")
     ? [update.slug, update.slug.slice(0, -1)]
     : [update.slug, `${update.slug}/`];
@@ -330,7 +330,7 @@ async function writeFavoriteInAppNotifications(admin, db, update, dryRun) {
     message: update.episodeTitle
       ? `${update.episodeTitle} telah rilis!`
       : "Anime terbaru telah ditambahkan!",
-    timestamp: admin.firestore.FieldValue.serverTimestamp(),
+    timestamp: FieldValue.serverTimestamp(),
     read: false,
   };
 
@@ -353,16 +353,19 @@ async function run() {
     ""
   );
 
-  const admin = require("firebase-admin");
-  if (admin.apps.length === 0) {
+  const { initializeApp, getApps, cert } = require("firebase-admin/app");
+  const { getFirestore, FieldValue } = require("firebase-admin/firestore");
+  const { getMessaging } = require("firebase-admin/messaging");
+
+  if (getApps().length === 0) {
     const serviceAccount = parseServiceAccount(process.env.FIREBASE_SERVICE_ACCOUNT);
-    admin.initializeApp({
-      credential: admin.credential.cert(serviceAccount),
+    initializeApp({
+      credential: cert(serviceAccount),
     });
   }
 
-  const db = admin.firestore();
-  const messaging = admin.messaging();
+  const db = getFirestore();
+  const messaging = getMessaging();
 
   const httpClient = axios.create({
     baseURL: apiBase,
@@ -430,7 +433,7 @@ async function run() {
 
     try {
       const inAppCount = await writeFavoriteInAppNotifications(
-        admin,
+        FieldValue,
         db,
         update,
         dryRun
@@ -453,7 +456,7 @@ async function run() {
       {
         last_seen_slugs: nextSlugs,
         last_episode_by_slug: nextEpisodeBySlug,
-        updated_at: admin.firestore.FieldValue.serverTimestamp(),
+        updated_at: FieldValue.serverTimestamp(),
       },
       { merge: true }
     );
