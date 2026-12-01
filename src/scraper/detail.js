@@ -52,8 +52,13 @@ function extractPoster($, schema) {
  * @returns {Promise<object>} Series detail object
  */
 async function scrapeDetail(slug) {
-  const cleanSlug = (slug || "").trim();
-  if (!cleanSlug) {
+  if (typeof slug !== "string") {
+    const err = new Error("Series slug is required");
+    err.statusCode = 400;
+    throw err;
+  }
+  const cleanSlug = slug.trim();
+  if (!cleanSlug || cleanSlug.length > 150 || /[\r\n\0]/.test(cleanSlug)) {
     const err = new Error("Series slug is required");
     err.statusCode = 400;
     throw err;

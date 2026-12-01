@@ -15,11 +15,10 @@ function createRateLimiter({
       return next();
     }
 
-    const forwarded = req.headers["x-forwarded-for"];
-    const rawIp = Array.isArray(forwarded)
-      ? forwarded[0]
-      : String(forwarded || req.ip || req.socket?.remoteAddress || "unknown");
-    const ip = rawIp.split(",")[0].trim() || "unknown";
+    // Rely on Express's trusted `req.ip` (governed by `app.set("trust proxy", 1)`)
+    // instead of trusting client-spoofable leftmost X-Forwarded-For headers.
+    const rawIp = String(req.ip || req.socket?.remoteAddress || "unknown").trim();
+    const ip = rawIp || "unknown";
 
     const now = Date.now();
     let timestamps = buckets.get(ip);

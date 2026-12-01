@@ -13,6 +13,8 @@ router.get("/api/v1/ongoing", cacheMiddleware(600), controller.getOngoing);
 router.get("/api/v1/completed", cacheMiddleware(600), controller.getCompleted);
 router.get("/api/v1/movie", cacheMiddleware(600), controller.getMovie);
 router.get("/api/v1/latest", cacheMiddleware(600), controller.getLatest);
+router.get("/api/v1/popular", cacheMiddleware(600), controller.getPopular);
+router.get("/api/v1/top-views", cacheMiddleware(600), controller.getPopular);
 router.get("/api/v1/search/:query", cacheMiddleware(600), controller.getSearch);
 
 // Static / slower-changing endpoints (1 hour cache)

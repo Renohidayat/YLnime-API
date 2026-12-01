@@ -9,9 +9,14 @@ const { BASE_URL } = require("../constant/config");
  * @returns {Promise<Array>} Matching anime list
  */
 async function scrapeSearch(query) {
-  const cleanQuery = (query || "").trim();
-  if (!cleanQuery) {
+  if (typeof query !== "string") {
     const err = new Error("Search query is required");
+    err.statusCode = 400;
+    throw err;
+  }
+  const cleanQuery = query.trim();
+  if (!cleanQuery || cleanQuery.length > 100) {
+    const err = new Error("Invalid search query");
     err.statusCode = 400;
     throw err;
   }

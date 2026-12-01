@@ -157,11 +157,27 @@ function extractInlineStreams($, fallbackQuality, watchUrl) {
  * @returns {Promise<object>} Episode details
  */
 async function scrapeEpisode(slug, episodeId, reso = "") {
-  const cleanSlug = (slug || "").trim();
-  const cleanEpisodeId = (episodeId || "").trim();
+  if (
+    typeof slug !== "string" ||
+    typeof episodeId !== "string" ||
+    (reso !== undefined && reso !== null && typeof reso !== "string")
+  ) {
+    const err = new Error("Series slug and episodeId are required");
+    err.statusCode = 400;
+    throw err;
+  }
+  const cleanSlug = slug.trim();
+  const cleanEpisodeId = episodeId.trim();
   const cleanReso = (reso || "").trim().toLowerCase();
 
-  if (!cleanSlug || !cleanEpisodeId) {
+  if (
+    !cleanSlug ||
+    !cleanEpisodeId ||
+    cleanSlug.length > 150 ||
+    cleanEpisodeId.length > 150 ||
+    /[\r\n\0]/.test(cleanSlug) ||
+    /[\r\n\0]/.test(cleanEpisodeId)
+  ) {
     const err = new Error("Series slug and episodeId are required");
     err.statusCode = 400;
     throw err;

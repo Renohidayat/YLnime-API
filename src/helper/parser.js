@@ -44,8 +44,13 @@ function parsePageNumber(rawPage) {
   if (rawPage === undefined || rawPage === null || rawPage === "") {
     return 1;
   }
+  if (typeof rawPage !== "string" && typeof rawPage !== "number") {
+    const err = new Error("Invalid page number");
+    err.statusCode = 400;
+    throw err;
+  }
   const pageNum = Number(rawPage);
-  if (!Number.isInteger(pageNum) || pageNum < 1) {
+  if (!Number.isInteger(pageNum) || pageNum < 1 || pageNum > 1000) {
     const err = new Error("Invalid page number");
     err.statusCode = 400;
     throw err;

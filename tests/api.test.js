@@ -24,6 +24,14 @@ const {
   classifyStreamType,
 } = require("../src/scraper/episode");
 const { scrapeDetail } = require("../src/scraper/detail");
+const { scrapePopular } = require("../src/scraper/popular");
+const {
+  cleanAnimeSearchTitle,
+  extractAnilistIdFromThumb,
+  pickBestAniListMedia,
+  enrichPopularBanners,
+  clearBannerCache,
+} = require("../src/helper/bannerArtwork");
 const { isPrivateOrLocalHost } = require("../src/controller/animeController");
 const { createRateLimiter } = require("../src/helper/rateLimiter");
 const { BASE_URL } = require("../src/constant/config");
@@ -207,7 +215,14 @@ test("SSRF host checks, health endpoint, and cacheMiddleware work as expected", 
   assert.equal(isPrivateOrLocalHost("127.0.0.1"), true);
   assert.equal(isPrivateOrLocalHost("169.254.169.254"), true);
   assert.equal(isPrivateOrLocalHost("192.168.1.1"), true);
+  assert.equal(isPrivateOrLocalHost("100.100.100.200"), true);
   assert.equal(isPrivateOrLocalHost("localhost"), true);
+  assert.equal(isPrivateOrLocalHost("foo.localhost."), true);
+  assert.equal(isPrivateOrLocalHost("::"), true);
+  assert.equal(isPrivateOrLocalHost("::ffff:7f00:1"), true);
+  assert.equal(isPrivateOrLocalHost("::ffff:127.0.0.1"), true);
+  assert.equal(isPrivateOrLocalHost("fe90::1"), true);
+  assert.equal(isPrivateOrLocalHost("ff02::1"), true);
   assert.equal(isPrivateOrLocalHost("cdn.myanimelist.net"), false);
 
   clearResponseCache();
@@ -221,6 +236,7 @@ test("SSRF host checks, health endpoint, and cacheMiddleware work as expected", 
     const health = await fetch(`${base}/health`);
     assert.equal(health.status, 200);
     assert.equal(health.headers.get("x-content-type-options"), "nosniff");
+    assert.equal(health.headers.get("x-frame-options"), "DENY");
     assert.equal(health.headers.get("x-powered-by"), null);
     const healthJson = await health.json();
     assert.equal(healthJson.status, true);
@@ -233,6 +249,27 @@ test("SSRF host checks, health endpoint, and cacheMiddleware work as expected", 
     assert.equal(badProxy.status, 400);
     const badProxyJson = await badProxy.json();
     assert.equal(badProxyJson.message, "Disallowed image host");
+
+    const badMappedV6 = await fetch(
+      `${base}/api/v1/proxy-image?url=${encodeURIComponent(
+        "http://[::ffff:127.0.0.1]/secret"
+      )}`
+    );
+    assert.equal(badMappedV6.status, 400);
+
+    const badPort = await fetch(
+      `${base}/api/v1/proxy-image?url=${encodeURIComponent(
+        "https://cdn.myanimelist.net:8443/a.jpg"
+      )}`
+    );
+    assert.equal(badPort.status, 400);
+
+    const badCreds = await fetch(
+      `${base}/api/v1/proxy-image?url=${encodeURIComponent(
+        "https://user:pass@cdn.myanimelist.net/a.jpg"
+      )}`
+    );
+    assert.equal(badCreds.status, 400);
 
     const badPage = await fetch(`${base}/api/v1/completed?page=abc`);
     assert.equal(badPage.status, 400);
@@ -456,9 +493,10 @@ test("scrapeEpisode and scrapeDetail evict transient fallback HTML instead of po
 
 test("createRateLimiter throttles burst IP requests with 429 and cacheMiddleware sets edge s-maxage", () => {
   const limiter = createRateLimiter({ windowMs: 60000, maxRequests: 2 });
-  const makeReq = (ip, path = "/api/v1/ongoing") => ({
+  const makeReq = (ip, path = "/api/v1/ongoing", spoofHeader) => ({
     path,
-    headers: { "x-forwarded-for": ip },
+    ip,
+    headers: spoofHeader ? { "x-forwarded-for": spoofHeader } : {},
   });
   const makeRes = () => {
     const out = { statusCode: 200, headers: {}, body: null };
@@ -478,10 +516,10 @@ test("createRateLimiter throttles burst IP requests with 429 and cacheMiddleware
   };
 
   let passed = 0;
-  limiter(makeReq("203.0.113.10"), makeRes(), () => passed++);
-  limiter(makeReq("203.0.113.10"), makeRes(), () => passed++);
+  limiter(makeReq("203.0.113.10", "/api/v1/ongoing", "1.1.1.1"), makeRes(), () => passed++);
+  limiter(makeReq("203.0.113.10", "/api/v1/ongoing", "2.2.2.2"), makeRes(), () => passed++);
   const blockedRes = makeRes();
-  limiter(makeReq("203.0.113.10"), blockedRes, () => passed++);
+  limiter(makeReq("203.0.113.10", "/api/v1/ongoing", "3.3.3.3"), blockedRes, () => passed++);
   assert.equal(passed, 2);
   assert.equal(blockedRes.statusCode, 429);
   assert.ok(blockedRes.headers["Retry-After"]);
@@ -552,5 +590,208 @@ test("scrapeEpisode filters fake fallback resolutions like 1080p -> 720p", async
   } finally {
     axios.get = originalGet;
     clearFetchCache();
+  }
+});
+
+test("scrapePopular extracts Top Anime Berdasarkan Views across tabs and rejects invalid period", async () => {
+  clearFetchCache();
+  clearBannerCache();
+  const originalGet = axios.get;
+  const originalPost = axios.post;
+
+  try {
+    axios.post = async () => ({ status: 200, data: { data: {} } });
+    axios.get = async (url) => {
+      if (String(url).includes("kitsu.io")) {
+        return { status: 200, data: { data: [] } };
+      }
+      return {
+        status: 200,
+        data: `
+        <html><body>
+          <div class="tab-content" id="topAnimeTabsContent">
+            <div class="tab-pane fade show active" id="top-today">
+              <div class="card h-100">
+                <div class="card-img-wrapper">
+                  <img src="https://img.test/onepiece.jpg" class="card-img-top" alt="Cover">
+                  <a href="?series=1piece-sub-indo" class="stretched-link"></a>
+                </div>
+                <span class="badge">1</span>
+                <div class="card-body">
+                  <h6 class="card-title">One Piece</h6>
+                  <small class="text-muted">3,083 Views</small>
+                </div>
+              </div>
+              <div class="card h-100">
+                <div class="card-img-wrapper">
+                  <img src="https://img.test/bleach.jpg" class="card-img-top" alt="Cover">
+                  <a href="?series=bleach" class="stretched-link"></a>
+                </div>
+                <span class="badge">2</span>
+                <div class="card-body">
+                  <h6 class="card-title">Bleach</h6>
+                  <small class="text-muted">1,333 Views</small>
+                </div>
+              </div>
+            </div>
+            <div class="tab-pane fade" id="top-sevendays">
+              <div class="card h-100">
+                <div class="card-img-wrapper">
+                  <img src="https://img.test/onepiece.jpg" class="card-img-top" alt="Cover">
+                  <a href="?series=1piece-sub-indo" class="stretched-link"></a>
+                </div>
+                <span class="badge">1</span>
+                <div class="card-body">
+                  <h6 class="card-title">One Piece</h6>
+                  <small class="text-muted">26,396 Views</small>
+                </div>
+              </div>
+              <div class="card h-100">
+                <div class="card-img-wrapper">
+                  <img src="https://img.test/bc2.jpg" class="card-img-top" alt="Cover">
+                  <a href="?series=black-clover-s2" class="stretched-link"></a>
+                </div>
+                <span class="badge">5</span>
+                <div class="card-body">
+                  <h6 class="card-title">Black Clover Season 2</h6>
+                  <small class="text-muted">6,729 Views</small>
+                </div>
+              </div>
+            </div>
+          </div>
+          ${" ".repeat(120)}
+        </body></html>
+      `,
+      };
+    };
+
+    const today = await scrapePopular("today");
+    assert.equal(today.length, 2);
+    assert.deepEqual(today[0], {
+      title: "One Piece",
+      slug: "1piece-sub-indo",
+      thumb: "https://img.test/onepiece.jpg",
+      rank: 1,
+      views: "3,083 Views",
+      day: "3,083 Views",
+      period: "today",
+    });
+
+    const all = await scrapePopular("all");
+    assert.equal(all.length, 3);
+    assert.equal(all[2].slug, "black-clover-s2");
+    assert.equal(all[2].period, "7days");
+
+    await assert.rejects(() => scrapePopular("invalid_period"), {
+      statusCode: 400,
+    });
+  } finally {
+    axios.get = originalGet;
+    axios.post = originalPost;
+    clearFetchCache();
+    clearBannerCache();
+  }
+});
+
+test("bannerArtwork cleans titles, extracts embedded AniList IDs, and falls back to Kitsu safely", async () => {
+  clearBannerCache();
+  const originalGet = axios.get;
+  const originalPost = axios.post;
+
+  try {
+    assert.equal(cleanAnimeSearchTitle("Gintama (Fix)"), "Gintama");
+    assert.equal(
+      cleanAnimeSearchTitle("Naruto Shippuden (HD) Sub Indo"),
+      "Naruto Shippuden"
+    );
+    assert.equal(
+      extractAnilistIdFromThumb(
+        "https://ylnime.com/cover/series-1581-anilist-918-abc.png"
+      ),
+      918
+    );
+
+    const bestDb = pickBestAniListMedia(
+      [
+        {
+          id: 813,
+          title: { romaji: "Dragon Ball Z", english: "Dragon Ball Z" },
+          bannerImage: "https://s4.anilist.co/banner/dbz.jpg",
+        },
+        {
+          id: 223,
+          title: { romaji: "Dragon Ball", english: "Dragon Ball" },
+          bannerImage: "https://s4.anilist.co/banner/db.jpg",
+        },
+      ],
+      "Dragon Ball"
+    );
+    assert.equal(bestDb.id, 223);
+    assert.equal(bestDb.bannerImage, "https://s4.anilist.co/banner/db.jpg");
+
+    axios.post = async () => ({
+      status: 200,
+      data: {
+        data: {
+          m0: {
+            id: 918,
+            title: { romaji: "Gintama" },
+            bannerImage: "https://s4.anilist.co/banner/918.jpg",
+            coverImage: { extraLarge: "https://s4.anilist.co/cover/918.jpg" },
+          },
+          m1: {
+            media: [
+              {
+                id: 999,
+                title: { romaji: "Rare OVA" },
+                bannerImage: null,
+                coverImage: { extraLarge: "https://s4.anilist.co/cover/999.jpg" },
+              },
+            ],
+          },
+        },
+      },
+    });
+    axios.get = async () => ({
+      status: 200,
+      data: {
+        data: [
+          {
+            attributes: {
+              coverImage: { original: "https://media.kitsu.app/cover/999.jpg" },
+            },
+          },
+        ],
+      },
+    });
+
+    const sample = [
+      {
+        title: "Gintama (Fix)",
+        slug: "gintama-fix",
+        thumb: "https://ylnime.com/cover/series-1581-anilist-918-x.png",
+      },
+      {
+        title: "Rare OVA",
+        slug: "rare-ova",
+        thumb: "https://ylnime.com/cover/rare.png",
+      },
+    ];
+    await enrichPopularBanners(sample);
+    assert.equal(sample[0].bannerImage, "https://s4.anilist.co/banner/918.jpg");
+    assert.equal(sample[1].bannerImage, "https://media.kitsu.app/cover/999.jpg");
+
+    // Ensure failure never throws
+    clearBannerCache();
+    axios.post = async () => {
+      throw new Error("Network down");
+    };
+    const offlineItem = [{ title: "Bleach", slug: "bleach", thumb: "t.jpg" }];
+    await enrichPopularBanners(offlineItem);
+    assert.equal(offlineItem[0].bannerImage, undefined);
+  } finally {
+    axios.get = originalGet;
+    axios.post = originalPost;
+    clearBannerCache();
   }
 });

@@ -9,6 +9,11 @@ const { BASE_URL } = require("../constant/config");
  * @returns {Promise<Array>} Anime list
  */
 async function scrapeAnimeList(letter = "") {
+  if (letter !== undefined && letter !== null && typeof letter !== "string") {
+    const err = new Error("Letter filter must be A-Z or #");
+    err.statusCode = 400;
+    throw err;
+  }
   const cleanLetter = (letter || "").trim().toUpperCase();
   if (cleanLetter && !/^([A-Z]|#)$/.test(cleanLetter)) {
     const err = new Error("Letter filter must be A-Z or #");

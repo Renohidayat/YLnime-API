@@ -7,15 +7,36 @@ const { createRateLimiter } = require("./src/helper/rateLimiter");
 const app = express();
 
 app.set("trust proxy", 1);
+app.set("query parser", "simple");
 app.disable("x-powered-by");
-app.use(cors());
+
+const allowedOrigins = (process.env.CORS_ORIGINS || "")
+  .split(",")
+  .map((o) => o.trim())
+  .filter(Boolean);
+app.use(
+  cors(
+    allowedOrigins.length > 0
+      ? { origin: allowedOrigins }
+      : undefined
+  )
+);
 app.use(compression());
 app.use((req, res, next) => {
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("Referrer-Policy", "no-referrer");
+  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+  res.setHeader("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'");
   next();
 });
 app.use(createRateLimiter());
+app.use(
+  "/api/v1/proxy-image",
+  createRateLimiter({
+    maxRequests: Number(process.env.PROXY_RATE_LIMIT_MAX || 90),
+  })
+);
 app.use(route);
 
 // Global error handler

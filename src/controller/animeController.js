@@ -1,4 +1,8 @@
 const axios = require("axios");
+const dns = require("dns");
+const http = require("http");
+const https = require("https");
+const net = require("net");
 const {
   BASE_URL,
   USER_AGENT,
@@ -17,6 +21,7 @@ const { scrapeGenres, scrapeAnimeByGenre } = require("../scraper/genre");
 const { scrapeDetail } = require("../scraper/detail");
 const { scrapeEpisode } = require("../scraper/episode");
 const { scrapeRecommendations } = require("../scraper/recommendation");
+const { scrapePopular } = require("../scraper/popular");
 
 function handleEndpoint(name, fetcherFn, fallbackMessage) {
   return async function controller(req, res) {
@@ -31,9 +36,13 @@ function handleEndpoint(name, fetcherFn, fallbackMessage) {
       console.error(`[${name}]`, error.message);
       if (!res.headersSent) {
         const statusCode = error.statusCode || 500;
+        const message =
+          statusCode >= 400 && statusCode < 500
+            ? error.message || fallbackMessage
+            : fallbackMessage;
         return res.status(statusCode).json({
           status: false,
-          message: error.message || fallbackMessage,
+          message,
           data: null,
         });
       }
@@ -55,9 +64,13 @@ function handlePaginatedEndpoint(name, fetcherFn, fallbackMessage) {
       console.error(`[${name}]`, error.message);
       if (!res.headersSent) {
         const statusCode = error.statusCode || 500;
+        const message =
+          statusCode >= 400 && statusCode < 500
+            ? error.message || fallbackMessage
+            : fallbackMessage;
         return res.status(statusCode).json({
           status: false,
-          message: error.message || fallbackMessage,
+          message,
           data: null,
         });
       }
@@ -80,6 +93,7 @@ function getApiInfo(req, res) {
           completed: "/api/v1/completed?page=1",
           movie: "/api/v1/movie",
           latest: "/api/v1/latest?page=1",
+          popular: "/api/v1/popular?period=all",
           recommendations: "/api/v1/recommendations",
           schedule: "/api/v1/schedule",
           search: "/api/v1/search/:query",
@@ -97,7 +111,7 @@ function getApiInfo(req, res) {
     if (!res.headersSent) {
       return res.status(500).json({
         status: false,
-        message: error.message || "Internal server error",
+        message: "Internal server error",
         data: null,
       });
     }
@@ -116,41 +130,136 @@ function getHealth(req, res) {
   });
 }
 
+const ALLOWED_IMAGE_MIMES = new Set([
+  "image/jpeg",
+  "image/jpg",
+  "image/png",
+  "image/webp",
+  "image/gif",
+  "image/avif",
+]);
+
+function isPrivateIpv4(ip) {
+  const parts = ip.split(".").map(Number);
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return true;
+  }
+  const [a, b, c] = parts;
+  return (
+    a === 0 || // 0.0.0.0/8 "this network"
+    a === 10 || // 10.0.0.0/8 private
+    (a === 100 && b >= 64 && b <= 127) || // 100.64.0.0/10 CGNAT & cloud metadata
+    a === 127 || // 127.0.0.0/8 loopback
+    (a === 169 && b === 254) || // 169.254.0.0/16 link-local / IMDS
+    (a === 172 && b >= 16 && b <= 31) || // 172.16.0.0/12 private
+    (a === 192 && b === 0 && (c === 0 || c === 2)) || // IETF / TEST-NET-1
+    (a === 192 && b === 168) || // 192.168.0.0/16 private
+    (a === 198 && (b === 18 || b === 19)) || // 198.18.0.0/15 benchmarking
+    (a === 198 && b === 51 && c === 100) || // TEST-NET-2
+    (a === 203 && b === 0 && c === 113) || // TEST-NET-3
+    a >= 224 // 224.0.0.0/4 multicast & 240.0.0.0/4 reserved/broadcast
+  );
+}
+
+function expandIpv6Hextets(ip) {
+  const clean = ip.split("%")[0].toLowerCase();
+  const v4DottedMatch = clean.match(/:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/);
+  let working = clean;
+  if (v4DottedMatch) {
+    const v4 = v4DottedMatch[1].split(".").map(Number);
+    if (v4.some((n) => n < 0 || n > 255)) return null;
+    const h1 = ((v4[0] << 8) | v4[1]).toString(16);
+    const h2 = ((v4[2] << 8) | v4[3]).toString(16);
+    working = clean.slice(0, clean.length - v4DottedMatch[1].length) + `${h1}:${h2}`;
+  }
+
+  const halves = working.split("::");
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(":").filter(Boolean) : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(":").filter(Boolean) : [];
+  const missing = 8 - (left.length + right.length);
+  if (halves.length === 1 && left.length !== 8) return null;
+  if (halves.length === 2 && missing < 0) return null;
+
+  const full = [
+    ...left,
+    ...Array(Math.max(0, missing)).fill("0"),
+    ...right,
+  ];
+  if (full.length !== 8) return null;
+  return full.map((h) => Number.parseInt(h, 16));
+}
+
+function isPrivateIp(ipStr) {
+  const ip = String(ipStr || "").trim().split("%")[0];
+  const family = net.isIP(ip);
+  if (family === 4) {
+    return isPrivateIpv4(ip);
+  }
+  if (family === 6) {
+    const hextets = expandIpv6Hextets(ip);
+    if (!hextets) return true;
+
+    const allZeroExceptLast = hextets.slice(0, 7).every((h) => h === 0);
+    // Unspecified :: or loopback ::1
+    if (allZeroExceptLast && (hextets[7] === 0 || hextets[7] === 1)) {
+      return true;
+    }
+
+    // IPv4-mapped ::ffff:0:0/96 or IPv4-compatible ::/96
+    const isV4Mapped =
+      hextets.slice(0, 5).every((h) => h === 0) &&
+      (hextets[5] === 0xffff || hextets[5] === 0x0000);
+    if (isV4Mapped) {
+      const a = (hextets[6] >> 8) & 0xff;
+      const b = hextets[6] & 0xff;
+      const c = (hextets[7] >> 8) & 0xff;
+      const d = hextets[7] & 0xff;
+      return isPrivateIpv4(`${a}.${b}.${c}.${d}`);
+    }
+
+    // NAT64 prefix 64:ff9b::/96 -> extract embedded IPv4
+    if (
+      hextets[0] === 0x0064 &&
+      hextets[1] === 0xff9b &&
+      hextets.slice(2, 6).every((h) => h === 0)
+    ) {
+      const a = (hextets[6] >> 8) & 0xff;
+      const b = hextets[6] & 0xff;
+      const c = (hextets[7] >> 8) & 0xff;
+      const d = hextets[7] & 0xff;
+      return isPrivateIpv4(`${a}.${b}.${c}.${d}`);
+    }
+
+    const first = hextets[0];
+    if ((first & 0xfe00) === 0xfc00) return true; // fc00::/7 unique local
+    if ((first & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+    if ((first & 0xffc0) === 0xfec0) return true; // fec0::/10 deprecated site-local
+    if ((first & 0xff00) === 0xff00) return true; // ff00::/8 multicast
+    if (first === 0x2001 && hextets[1] === 0x0db8) return true; // 2001:db8::/32 doc
+    return false;
+  }
+  return true;
+}
+
 function isPrivateOrLocalHost(hostname) {
-  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  const host = String(hostname || "")
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.+$/, "");
   if (
+    !host ||
     host === "localhost" ||
-    host === "0.0.0.0" ||
-    host === "::1" ||
+    host.endsWith(".localhost") ||
     host.endsWith(".local") ||
     host.endsWith(".internal")
   ) {
     return true;
   }
 
-  const ipv4Match = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
-  if (ipv4Match) {
-    const [, a, b] = ipv4Match.map(Number);
-    if (
-      a === 0 ||
-      a === 10 ||
-      a === 127 ||
-      (a === 169 && b === 254) ||
-      (a === 172 && b >= 16 && b <= 31) ||
-      (a === 192 && b === 168)
-    ) {
-      return true;
-    }
+  if (net.isIP(host.split("%")[0]) !== 0) {
+    return isPrivateIp(host);
   }
-
-  if (
-    host.startsWith("fc") ||
-    host.startsWith("fd") ||
-    host.startsWith("fe80:")
-  ) {
-    return true;
-  }
-
   return false;
 }
 
@@ -158,6 +267,16 @@ function validateExternalUrl(rawUrl) {
   const parsed = new URL(rawUrl);
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     const err = new Error("Invalid image URL");
+    err.statusCode = 400;
+    throw err;
+  }
+  if (parsed.username || parsed.password) {
+    const err = new Error("Invalid image URL");
+    err.statusCode = 400;
+    throw err;
+  }
+  if (parsed.port && parsed.port !== "80" && parsed.port !== "443") {
+    const err = new Error("Disallowed image port");
     err.statusCode = 400;
     throw err;
   }
@@ -169,28 +288,83 @@ function validateExternalUrl(rawUrl) {
   return parsed;
 }
 
+function createSsrfSafeLookup() {
+  return function safeLookup(hostname, options, callback) {
+    let opts = options;
+    let cb = callback;
+    if (typeof opts === "function") {
+      cb = opts;
+      opts = {};
+    }
+
+    if (isPrivateOrLocalHost(hostname)) {
+      const err = new Error("Disallowed image host");
+      err.statusCode = 400;
+      err.noRetry = true;
+      return cb(err);
+    }
+
+    dns.lookup(hostname, { all: true }, (lookupErr, addresses) => {
+      if (lookupErr) return cb(lookupErr);
+      if (!Array.isArray(addresses) || addresses.length === 0) {
+        return cb(new Error("Host resolution returned no addresses"));
+      }
+      for (const entry of addresses) {
+        if (isPrivateIp(entry.address)) {
+          const err = new Error("Disallowed image host");
+          err.statusCode = 400;
+          err.noRetry = true;
+          return cb(err);
+        }
+      }
+
+      const preferredFamily = opts && opts.family;
+      const picked = preferredFamily
+        ? addresses.find((a) => a.family === preferredFamily) || addresses[0]
+        : addresses[0];
+      if (opts && opts.all) {
+        return cb(null, [picked]);
+      }
+      return cb(null, picked.address, picked.family);
+    });
+  };
+}
+
 async function proxyImage(req, res) {
-  const imageUrl = (req.query.url || "").trim();
-  if (!imageUrl) {
-    return res.status(400).json({
-      status: false,
-      message: "Missing url query parameter",
-      data: null,
-    });
-  }
-
-  let parsedUrl;
   try {
-    parsedUrl = validateExternalUrl(imageUrl);
-  } catch (err) {
-    return res.status(err.statusCode || 400).json({
-      status: false,
-      message: err.statusCode ? err.message : "Invalid image URL",
-      data: null,
-    });
-  }
+    const rawParam = req.query.url;
+    if (typeof rawParam !== "string") {
+      return res.status(400).json({
+        status: false,
+        message: "Invalid url query parameter",
+        data: null,
+      });
+    }
 
-  try {
+    const imageUrl = rawParam.trim();
+    if (!imageUrl || imageUrl.length > 2048) {
+      return res.status(400).json({
+        status: false,
+        message: "Missing or invalid url query parameter",
+        data: null,
+      });
+    }
+
+    let parsedUrl;
+    try {
+      parsedUrl = validateExternalUrl(imageUrl);
+    } catch (err) {
+      return res.status(err.statusCode || 400).json({
+        status: false,
+        message: err.statusCode ? err.message : "Invalid image URL",
+        data: null,
+      });
+    }
+
+    const safeLookup = createSsrfSafeLookup();
+    const httpAgent = new http.Agent({ lookup: safeLookup });
+    const httpsAgent = new https.Agent({ lookup: safeLookup });
+
     const maxAttempts = IS_VERCEL ? 2 : RETRY_CONFIG.maxRetries;
     let lastError = null;
 
@@ -201,9 +375,24 @@ async function proxyImage(req, res) {
           timeout: TIMEOUT,
           maxRedirects: 3,
           maxContentLength: 10 * 1024 * 1024,
+          httpAgent,
+          httpsAgent,
           beforeRedirect: (options) => {
-            const targetHost = options.hostname || "";
-            if (isPrivateOrLocalHost(targetHost)) {
+            const proto = String(options.protocol || "").toLowerCase();
+            if (proto && proto !== "http:" && proto !== "https:") {
+              const err = new Error("Invalid redirect protocol");
+              err.statusCode = 400;
+              err.noRetry = true;
+              throw err;
+            }
+            const portStr = options.port ? String(options.port) : "";
+            if (portStr && portStr !== "80" && portStr !== "443") {
+              const err = new Error("Disallowed image port");
+              err.statusCode = 400;
+              err.noRetry = true;
+              throw err;
+            }
+            if (isPrivateOrLocalHost(options.hostname || "")) {
               const err = new Error("Disallowed image host");
               err.statusCode = 400;
               err.noRetry = true;
@@ -217,14 +406,17 @@ async function proxyImage(req, res) {
           validateStatus: () => true,
         });
 
-        const contentType = String(
+        const rawContentType = String(
           response.headers["content-type"] || ""
         ).toLowerCase();
+        const baseMime = rawContentType.split(";")[0].trim();
 
-        if (response.status === 200 && contentType.startsWith("image/")) {
+        if (response.status === 200 && ALLOWED_IMAGE_MIMES.has(baseMime)) {
           res.set("Cache-Control", "public, max-age=604800, immutable");
           res.set("X-Content-Type-Options", "nosniff");
-          res.set("Content-Type", contentType);
+          res.set("Content-Security-Policy", "default-src 'none'; sandbox");
+          res.set("Cross-Origin-Resource-Policy", "cross-origin");
+          res.set("Content-Type", baseMime);
           response.data.on("error", (streamErr) => {
             console.error("[proxyImage] Stream error:", streamErr.message);
             if (!res.headersSent) {
@@ -244,10 +436,10 @@ async function proxyImage(req, res) {
           response.data.destroy();
         }
 
-        if (response.status === 200 && !contentType.startsWith("image/")) {
+        if (response.status === 200 && !ALLOWED_IMAGE_MIMES.has(baseMime)) {
           return res.status(400).json({
             status: false,
-            message: "Target URL does not point to an image",
+            message: "Target URL does not point to a supported image",
             data: null,
           });
         }
@@ -313,6 +505,11 @@ module.exports = {
     "getLatest",
     (req) => scrapeLatest(req.query.page),
     "Failed to fetch latest anime"
+  ),
+  getPopular: handleEndpoint(
+    "getPopular",
+    (req) => scrapePopular(req.query.period),
+    "Failed to fetch popular anime"
   ),
   getRecommendations: handleEndpoint(
     "getRecommendations",

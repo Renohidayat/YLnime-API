@@ -45,8 +45,13 @@ async function scrapeGenres() {
  * @returns {Promise<{ items: Array, pagination: object }>} Anime list and pagination
  */
 async function scrapeAnimeByGenre(genre, page = 1) {
-  const cleanGenre = (genre || "").trim();
-  if (!cleanGenre) {
+  if (typeof genre !== "string") {
+    const err = new Error("Genre slug is required");
+    err.statusCode = 400;
+    throw err;
+  }
+  const cleanGenre = genre.trim();
+  if (!cleanGenre || cleanGenre.length > 150 || /[\r\n\0]/.test(cleanGenre)) {
     const err = new Error("Genre slug is required");
     err.statusCode = 400;
     throw err;
