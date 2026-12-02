@@ -110,4 +110,64 @@ test("detectUpdates detects new series, changed episode IDs, and builds deduplic
   assert.equal(msg.data.type, "new_episode");
   assert.equal(msg.data.animeEndpoint, "tensei-s3");
   assert.equal(msg.android.notification.channelId, "nimexx_channel_premium_v1");
+  assert.equal(msg.notification.imageUrl, "https://img/tensei.jpg");
+  assert.equal(msg.android.notification.imageUrl, "https://img/tensei.jpg");
+  assert.equal(
+    msg.android.notification.clickAction,
+    "FLUTTER_NOTIFICATION_CLICK"
+  );
+});
+
+test("detectUpdates checks latest and ongoing episode bumps even without schedule entry and preserves capped items", async () => {
+  const newSeries = Array.from({ length: 7 }, (_, i) => ({
+    title: `Series ${i + 1}`,
+    slug: `series-${i + 1}`,
+    thumb: `/cover/series-${i + 1}.jpg`,
+  }));
+
+  const capped = await detectUpdates({
+    latestItems: newSeries,
+    ongoingItems: [{ title: "Unscheduled Ongoing", slug: "unsched", thumb: "" }],
+    scheduleGroups: [],
+    existingSlugs: [],
+    existingEpisodeBySlug: { unsched: "ep-11" },
+    wibContext: { todayDay: "Senin", yesterdayDay: "Minggu", todayDateStr: "2 desember 2026" },
+    fetchDetailFn: async (slug) => {
+      if (slug === "unsched") {
+        return { episodes: [{ episode_id: "ep-12", episode_title: "Episode 12" }] };
+      }
+      return { episodes: [{ episode_id: `${slug}-ep-1`, episode_title: "Episode 1" }] };
+    },
+    isFirstRun: false,
+  });
+
+  // Only 5 notifications sent; series-6, series-7 and unsched must NOT be marked seen yet
+  assert.equal(capped.updates.length, 5);
+  assert.equal(capped.nextSlugs.includes("series-6"), false);
+  assert.equal(capped.nextSlugs.includes("series-7"), false);
+  assert.equal(capped.nextEpisodeBySlug["unsched"], "ep-11");
+
+  // Resolve relative thumb URL cleanly
+  const firstMsg = buildFcmMessage(capped.updates[0]);
+  assert.match(firstMsg.notification.imageUrl, /^https:\/\/.*\/cover\/series-1\.jpg$/);
+
+  // Next run without new series catches unsched ep-12 from ongoingItems
+  const followUp = await detectUpdates({
+    latestItems: [],
+    ongoingItems: [{ title: "Unscheduled Ongoing", slug: "unsched", thumb: "" }],
+    scheduleGroups: [],
+    existingSlugs: capped.nextSlugs,
+    existingEpisodeBySlug: capped.nextEpisodeBySlug,
+    wibContext: { todayDay: "Senin", yesterdayDay: "Minggu", todayDateStr: "2 desember 2026" },
+    fetchDetailFn: async (slug) =>
+      slug === "unsched"
+        ? { episodes: [{ episode_id: "ep-12", episode_title: "Episode 12" }] }
+        : null,
+    isFirstRun: false,
+  });
+
+  assert.equal(followUp.updates.length, 1);
+  assert.equal(followUp.updates[0].kind, "new_episode");
+  assert.equal(followUp.updates[0].slug, "unsched");
+  assert.equal(followUp.nextEpisodeBySlug["unsched"], "ep-12");
 });

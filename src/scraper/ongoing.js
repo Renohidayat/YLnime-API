@@ -7,10 +7,12 @@ const { BASE_URL } = require("../constant/config");
  * Scrape ongoing anime list from /ongoing.php
  * @returns {Promise<Array>} Ongoing anime list
  */
-async function scrapeOngoing() {
+async function scrapeOngoing(options = {}) {
   const url = `${BASE_URL}/ongoing.php`;
   try {
-    const html = await fetchPage(url, 600);
+    const html = await fetchPage(url, 600, {
+      forceRefresh: Boolean(options && options.forceRefresh),
+    });
     const $ = cheerio.load(html);
     return parseAnimeCards($, null, { includeDay: true });
   } catch (error) {

@@ -483,12 +483,20 @@ async function proxyImage(req, res) {
   }
 }
 
+function isRefreshRequested(req) {
+  return Boolean(
+    req &&
+      req.query &&
+      (req.query.refresh === "1" || req.query.refresh === "true")
+  );
+}
+
 module.exports = {
   getApiInfo,
   getHealth,
   getOngoing: handleEndpoint(
     "getOngoing",
-    () => scrapeOngoing(),
+    (req) => scrapeOngoing({ forceRefresh: isRefreshRequested(req) }),
     "Failed to fetch ongoing anime"
   ),
   getCompleted: handlePaginatedEndpoint(
@@ -503,7 +511,7 @@ module.exports = {
   ),
   getLatest: handlePaginatedEndpoint(
     "getLatest",
-    (req) => scrapeLatest(req.query.page),
+    (req) => scrapeLatest(req.query.page, { forceRefresh: isRefreshRequested(req) }),
     "Failed to fetch latest anime"
   ),
   getPopular: handleEndpoint(
@@ -518,7 +526,7 @@ module.exports = {
   ),
   getSchedule: handleEndpoint(
     "getSchedule",
-    () => scrapeSchedule(),
+    (req) => scrapeSchedule({ forceRefresh: isRefreshRequested(req) }),
     "Failed to fetch release schedule"
   ),
   getSearch: handleEndpoint(
@@ -543,7 +551,8 @@ module.exports = {
   ),
   getDetail: handleEndpoint(
     "getDetail",
-    (req) => scrapeDetail(req.params.slug),
+    (req) =>
+      scrapeDetail(req.params.slug, { forceRefresh: isRefreshRequested(req) }),
     "Failed to fetch anime detail"
   ),
   getEpisode: handleEndpoint(

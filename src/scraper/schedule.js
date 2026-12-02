@@ -24,10 +24,12 @@ function parseDayHeader(headerText) {
  * Scrape weekly release schedule from /jadwals.php
  * @returns {Promise<Array>} Schedule grouped by day
  */
-async function scrapeSchedule() {
+async function scrapeSchedule(options = {}) {
   const url = `${BASE_URL}/jadwals.php`;
   try {
-    const html = await fetchPage(url, 3600);
+    const html = await fetchPage(url, 3600, {
+      forceRefresh: Boolean(options && options.forceRefresh),
+    });
     const $ = cheerio.load(html);
     const results = [];
 

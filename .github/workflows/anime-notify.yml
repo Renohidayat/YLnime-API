@@ -2,8 +2,12 @@ name: Anime Updates Notifier
 
 on:
   schedule:
-    - cron: '*/15 * * * *'
+    # Off-peak 15-minute cadence avoids GitHub Actions :00/:15/:30/:45 queue throttling
+    - cron: '7,22,37,52 * * * *'
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
   group: anime-notifier
@@ -12,6 +16,7 @@ concurrency:
 jobs:
   notify:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

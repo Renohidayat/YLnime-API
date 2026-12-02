@@ -12,7 +12,7 @@ const { BASE_URL } = require("../constant/config");
  * @param {number|string} [page=1] Optional page number
  * @returns {Promise<{ items: Array, pagination: object }>} Latest anime list and pagination
  */
-async function scrapeLatest(page = 1) {
+async function scrapeLatest(page = 1, options = {}) {
   const pageNum = parsePageNumber(page);
   const url =
     pageNum > 1
@@ -20,7 +20,9 @@ async function scrapeLatest(page = 1) {
       : `${BASE_URL}/baru.php`;
 
   try {
-    const html = await fetchPage(url, 600);
+    const html = await fetchPage(url, 600, {
+      forceRefresh: Boolean(options && options.forceRefresh),
+    });
     const $ = cheerio.load(html);
     return {
       items: parseAnimeCards($, null, { includeDay: true }),

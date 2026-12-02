@@ -51,7 +51,7 @@ function extractPoster($, schema) {
  * @param {string} slug Series slug
  * @returns {Promise<object>} Series detail object
  */
-async function scrapeDetail(slug) {
+async function scrapeDetail(slug, options = {}) {
   if (typeof slug !== "string") {
     const err = new Error("Series slug is required");
     err.statusCode = 400;
@@ -127,7 +127,9 @@ async function scrapeDetail(slug) {
       };
     };
 
-    let html = await fetchPage(url, 3600);
+    let html = await fetchPage(url, 3600, {
+      forceRefresh: Boolean(options && options.forceRefresh),
+    });
     let parsed = parseDetailDom(html);
 
     if (!parsed.title && parsed.episodes.length === 0) {

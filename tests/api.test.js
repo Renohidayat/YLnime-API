@@ -795,3 +795,49 @@ test("bannerArtwork cleans titles, extracts embedded AniList IDs, and falls back
     clearBannerCache();
   }
 });
+
+test("cacheMiddleware bypasses memory cache and sets no-store when refresh=1 is requested", () => {
+  clearResponseCache();
+  const mw = cacheMiddleware(600);
+  const makeRes = () => ({
+    statusCode: 200,
+    headers: {},
+    set(k, v) {
+      this.headers[k] = v;
+    },
+    status(c) {
+      this.statusCode = c;
+      return this;
+    },
+    json(body) {
+      return body;
+    },
+  });
+
+  let hits = 0;
+  const r1 = makeRes();
+  mw({ method: "GET", originalUrl: "/api/v1/latest", query: {} }, r1, () => {
+    hits++;
+  });
+  r1.json({ status: true, message: "success", data: [{ slug: "a" }] });
+
+  // Second normal request hits cache
+  mw({ method: "GET", originalUrl: "/api/v1/latest", query: {} }, makeRes(), () => {
+    hits++;
+  });
+  assert.equal(hits, 1);
+
+  // Request with ?refresh=1 bypasses cache and enforces no-store
+  const r3 = makeRes();
+  mw(
+    { method: "GET", originalUrl: "/api/v1/latest?refresh=1", query: { refresh: "1" } },
+    r3,
+    () => {
+      hits++;
+    }
+  );
+  r3.json({ status: true, message: "success", data: [{ slug: "b" }] });
+  assert.equal(hits, 2);
+  assert.match(r3.headers["Cache-Control"], /no-store/);
+  clearResponseCache();
+});

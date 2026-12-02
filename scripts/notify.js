@@ -1,4 +1,5 @@
 const axios = require("axios");
+const { BASE_URL } = require("../src/constant/config");
 
 const DEFAULT_API_BASE_URL = "https://ylnime-api.vercel.app";
 const STATE_DOC_PATH = "system/anime_notifier_state";
@@ -6,7 +7,9 @@ const GLOBAL_TOPIC = "anime_updates";
 const ANDROID_CHANNEL_ID = "nimexx_channel_premium_v1";
 const MAX_NOTIFS_PER_RUN = 5;
 const MAX_STORED_SLUGS = 100;
-const DETAIL_CONCURRENCY = 3;
+const MAX_LATEST_EPISODE_CHECKS = 15;
+const MAX_ONGOING_EPISODE_CHECKS = 30;
+const DETAIL_CONCURRENCY = 5;
 
 const WIB_OFFSET_MS = 7 * 60 * 60 * 1000;
 const DAY_NAMES_ID = [
@@ -111,12 +114,35 @@ async function mapWithConcurrency(items, concurrency, mapper) {
 }
 
 /**
- * Detect new anime series (/latest) and newly released ongoing episodes (/schedule + /detail).
+ * Normalize a thumbnail/poster URL into an absolute https/http URL suitable for FCM & Android.
+ * Resolves root-relative paths against centralized BASE_URL and rejects non-HTTP values.
+ * @param {string} rawThumb Raw thumbnail URL
+ * @returns {string} Absolute HTTP(S) URL or empty string
+ */
+function resolveThumbUrl(rawThumb) {
+  const trimmed = String(rawThumb || "").trim();
+  if (!trimmed) return "";
+  try {
+    const resolved = trimmed.startsWith("http://") || trimmed.startsWith("https://")
+      ? new URL(trimmed)
+      : new URL(trimmed, BASE_URL);
+    if (resolved.protocol !== "http:" && resolved.protocol !== "https:") {
+      return "";
+    }
+    return resolved.toString();
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Detect new anime series (/latest) and newly released ongoing episodes (/schedule + /latest + /ongoing).
  * On first run (no stored state yet), seeds baseline without blasting notifications.
  * @returns {Promise<{ updates: Array<object>, nextSlugs: Array<string>, nextEpisodeBySlug: Record<string, string> }>}
  */
 async function detectUpdates({
   latestItems = [],
+  ongoingItems = [],
   scheduleGroups = [],
   existingSlugs = [],
   existingEpisodeBySlug = {},
@@ -128,6 +154,7 @@ async function detectUpdates({
   const nextEpisodeBySlug = { ...existingEpisodeBySlug };
   const updates = [];
   const notifiedInRun = new Set();
+  const committedNewSlugs = [];
 
   // 1. Check newly added series from /api/v1/latest
   const newSeries = latestItems.filter(
@@ -155,40 +182,62 @@ async function detectUpdates({
         nextEpisodeBySlug[item.slug] = latestEp.episode_id;
       }
       notifiedInRun.add(item.slug);
+      committedNewSlugs.push(item.slug);
       updates.push({
         kind: "new_series",
         slug: item.slug,
         title: item.title || detail?.title || item.slug,
-        thumb: item.thumb || detail?.thumb || "",
+        thumb: resolveThumbUrl(item.thumb || detail?.thumb || ""),
         episodeId: latestEp?.episode_id || "",
         episodeTitle: latestEp?.episode_title || "",
       });
     });
   }
 
-  // Merge new slugs ahead of existing ones, capped cleanly
+  // On first run, seed all latest slugs silently; otherwise only persist previously seen + actually notified slugs
+  const seededSlugs = isFirstRun
+    ? latestItems.map((item) => item?.slug).filter(Boolean)
+    : committedNewSlugs;
   const nextSlugs = Array.from(
-    new Set([
-      ...latestItems.map((item) => item?.slug).filter(Boolean),
-      ...existingSlugs.filter(Boolean),
-    ])
+    new Set([...seededSlugs, ...existingSlugs.filter(Boolean)])
   ).slice(0, MAX_STORED_SLUGS);
 
-  // 2. Check ongoing anime releasing today or yesterday in WIB
+  // 2. Check ongoing / recently-bumped anime releasing new episodes:
+  //    schedule (today/yesterday WIB) + top latest items + ongoing list
   const targetDays = new Set([wibContext.todayDay, wibContext.yesterdayDay]);
-  const activeOngoingMap = new Map();
+  const activeCandidateMap = new Map();
   for (const group of scheduleGroups) {
     if (!group || !targetDays.has(group.day)) continue;
     for (const anime of group.anime_list || []) {
-      if (anime?.slug && !activeOngoingMap.has(anime.slug)) {
-        activeOngoingMap.set(anime.slug, anime);
+      if (anime?.slug && !notifiedInRun.has(anime.slug) && !activeCandidateMap.has(anime.slug)) {
+        activeCandidateMap.set(anime.slug, anime);
       }
     }
   }
 
-  const ongoingCandidates = Array.from(activeOngoingMap.values());
-  const ongoingDetails = await mapWithConcurrency(
-    ongoingCandidates,
+  for (const item of latestItems.slice(0, MAX_LATEST_EPISODE_CHECKS)) {
+    if (
+      item?.slug &&
+      !notifiedInRun.has(item.slug) &&
+      !activeCandidateMap.has(item.slug)
+    ) {
+      activeCandidateMap.set(item.slug, item);
+    }
+  }
+
+  for (const item of ongoingItems.slice(0, MAX_ONGOING_EPISODE_CHECKS)) {
+    if (
+      item?.slug &&
+      !notifiedInRun.has(item.slug) &&
+      !activeCandidateMap.has(item.slug)
+    ) {
+      activeCandidateMap.set(item.slug, item);
+    }
+  }
+
+  const episodeCandidates = Array.from(activeCandidateMap.values());
+  const candidateDetails = await mapWithConcurrency(
+    episodeCandidates,
     DETAIL_CONCURRENCY,
     async (anime) => {
       try {
@@ -199,15 +248,16 @@ async function detectUpdates({
     }
   );
 
-  ongoingCandidates.forEach((anime, idx) => {
-    const detail = ongoingDetails[idx];
+  episodeCandidates.forEach((anime, idx) => {
+    const detail = candidateDetails[idx];
     const latestEp = detail?.episodes?.[0];
     if (!latestEp?.episode_id) return;
 
     const prevEpisodeId = existingEpisodeBySlug[anime.slug];
-    nextEpisodeBySlug[anime.slug] = latestEp.episode_id;
-
-    if (isFirstRun || notifiedInRun.has(anime.slug)) return;
+    if (isFirstRun || notifiedInRun.has(anime.slug)) {
+      nextEpisodeBySlug[anime.slug] = latestEp.episode_id;
+      return;
+    }
 
     const isKnownChanged =
       Boolean(prevEpisodeId) && prevEpisodeId !== latestEp.episode_id;
@@ -215,20 +265,24 @@ async function detectUpdates({
       !prevEpisodeId &&
       normalizeDateText(latestEp.date) === wibContext.todayDateStr;
 
-    if (
-      (isKnownChanged || isReleasedTodayFirstSeen) &&
-      updates.length < MAX_NOTIFS_PER_RUN
-    ) {
-      notifiedInRun.add(anime.slug);
-      updates.push({
-        kind: "new_episode",
-        slug: anime.slug,
-        title: anime.title || detail?.title || anime.slug,
-        thumb: anime.thumb || detail?.thumb || "",
-        episodeId: latestEp.episode_id,
-        episodeTitle: latestEp.episode_title || "",
-      });
+    if (isKnownChanged || isReleasedTodayFirstSeen) {
+      if (updates.length < MAX_NOTIFS_PER_RUN) {
+        notifiedInRun.add(anime.slug);
+        nextEpisodeBySlug[anime.slug] = latestEp.episode_id;
+        updates.push({
+          kind: "new_episode",
+          slug: anime.slug,
+          title: anime.title || detail?.title || anime.slug,
+          thumb: resolveThumbUrl(anime.thumb || detail?.thumb || ""),
+          episodeId: latestEp.episode_id,
+          episodeTitle: latestEp.episode_title || "",
+        });
+      }
+      // If capped (>= MAX_NOTIFS_PER_RUN), leave prevEpisodeId untouched so the next run picks it up
+      return;
     }
+
+    nextEpisodeBySlug[anime.slug] = latestEp.episode_id;
   });
 
   return {
@@ -267,10 +321,25 @@ function buildFcmMessage(update) {
   const body = update.episodeTitle
     ? `${update.episodeTitle} sudah tersedia di Nimexx!`
     : "Sudah bisa ditonton sekarang di Nimexx!";
+  const imageUrl = resolveThumbUrl(update.thumb);
+
+  const notification = { title, body };
+  const androidNotification = {
+    channelId: ANDROID_CHANNEL_ID,
+    sound: "notification",
+    color: "#FFC107",
+    clickAction: "FLUTTER_NOTIFICATION_CLICK",
+    tag: `anime_${topicSafe(update.slug)}_${topicSafe(update.episodeId || "new")}`,
+  };
+
+  if (imageUrl) {
+    notification.imageUrl = imageUrl;
+    androidNotification.imageUrl = imageUrl;
+  }
 
   return {
     condition: `'${GLOBAL_TOPIC}' in topics || '${animeTopic}' in topics`,
-    notification: { title, body },
+    notification,
     data: {
       type: "new_episode",
       endpoint: String(update.slug),
@@ -278,15 +347,11 @@ function buildFcmMessage(update) {
       animeTitle: String(update.title),
       episodeId: String(update.episodeId || ""),
       episodeTitle: String(update.episodeTitle || ""),
-      thumbUrl: String(update.thumb || ""),
+      thumbUrl: imageUrl,
     },
     android: {
       priority: "high",
-      notification: {
-        channelId: ANDROID_CHANNEL_ID,
-        sound: "notification",
-        color: "#FFC107",
-      },
+      notification: androidNotification,
     },
   };
 }
@@ -373,20 +438,33 @@ async function run() {
     headers: { Accept: "application/json" },
   });
 
-  const [latestRes, scheduleRes, stateSnap] = await Promise.all([
-    httpClient.get("/api/v1/latest"),
-    httpClient.get("/api/v1/schedule").catch(() => ({ data: { data: [] } })),
+  const refreshParams = { refresh: "1", _t: String(Date.now()) };
+  const [latestRes, ongoingRes, scheduleRes, stateSnap] = await Promise.all([
+    httpClient.get("/api/v1/latest", { params: refreshParams }),
+    httpClient
+      .get("/api/v1/ongoing", { params: refreshParams })
+      .catch(() => ({ data: { data: [] } })),
+    httpClient
+      .get("/api/v1/schedule", { params: refreshParams })
+      .catch(() => ({ data: { data: [] } })),
     db.doc(STATE_DOC_PATH).get(),
   ]);
 
   const latestItems = Array.isArray(latestRes.data?.data)
     ? latestRes.data.data
     : [];
+  const ongoingItems = Array.isArray(ongoingRes.data?.data)
+    ? ongoingRes.data.data
+    : [];
   const scheduleGroups = Array.isArray(scheduleRes.data?.data)
     ? scheduleRes.data.data
     : [];
 
-  if (latestItems.length === 0 && scheduleGroups.length === 0) {
+  if (
+    latestItems.length === 0 &&
+    ongoingItems.length === 0 &&
+    scheduleGroups.length === 0
+  ) {
     console.warn("[notify] Empty response from API; skipping state update.");
     return;
   }
@@ -396,6 +474,7 @@ async function run() {
 
   const { updates, nextSlugs, nextEpisodeBySlug } = await detectUpdates({
     latestItems,
+    ongoingItems,
     scheduleGroups,
     existingSlugs: Array.isArray(stateData.last_seen_slugs)
       ? stateData.last_seen_slugs
@@ -408,7 +487,10 @@ async function run() {
     wibContext: getWibContext(),
     fetchDetailFn: async (slug) => {
       const clean = slug.replace(/\/+$/, "");
-      const res = await httpClient.get(`/api/v1/detail/${encodeURIComponent(clean)}`);
+      const res = await httpClient.get(
+        `/api/v1/detail/${encodeURIComponent(clean)}`,
+        { params: refreshParams }
+      );
       return res.data?.data || null;
     },
     isFirstRun,
@@ -475,6 +557,7 @@ module.exports = {
   topicForAnime,
   getWibContext,
   normalizeDateText,
+  resolveThumbUrl,
   detectUpdates,
   buildFcmMessage,
   parseServiceAccount,

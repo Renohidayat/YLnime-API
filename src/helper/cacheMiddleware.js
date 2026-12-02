@@ -26,8 +26,12 @@ function cacheMiddleware(durationInSeconds = 600) {
       return next();
     }
 
+    const forceRefresh =
+      req.query &&
+      (req.query.refresh === "1" || req.query.refresh === "true");
+
     const key = `__express__${req.originalUrl || req.url}`;
-    const cachedEntry = responseCache.get(key);
+    const cachedEntry = forceRefresh ? null : responseCache.get(key);
 
     const edgeTtl = Math.max(60, Math.floor(durationInSeconds));
     const swrTtl = Math.min(86400, edgeTtl * 2);
@@ -41,6 +45,11 @@ function cacheMiddleware(durationInSeconds = 600) {
     const originalJson = res.json.bind(res);
 
     res.json = function cachedJson(body) {
+      if (forceRefresh) {
+        res.set("Cache-Control", "no-store, no-cache, must-revalidate");
+        return originalJson(body);
+      }
+
       if (res.statusCode === 200 && !hasEmptyPayload(body)) {
         if (responseCache.has(key)) {
           responseCache.delete(key);
