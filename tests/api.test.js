@@ -846,30 +846,46 @@ test("cacheMiddleware bypasses memory cache and sets no-store when refresh=1 is 
   clearResponseCache();
 });
 
-test("scrapeRecentlyCompleted filters out ongoing series & 1-ep movies and sorts newest first", async () => {
+test("scrapeRecentlyCompleted filters out ongoing/archives and sorts current-year (End) series first", async () => {
   assert.equal(parseIndonesianDateMs("30 November, 2026") > parseIndonesianDateMs("12 Mei, 2026"), true);
 
   const items = await scrapeRecentlyCompleted({
+    currentYear: 2026,
     scrapeLatestFn: async () => ({
       items: [
         { title: "Still Ongoing", slug: "still-ongoing", day: "", thumb: "o.jpg" },
-        { title: "Freshly Finished", slug: "fresh-fin", day: "", thumb: "f.jpg" },
+        { title: "Ex Ongoing End", slug: "ex-ongoing-end", day: "", thumb: "e.jpg" },
       ],
     }),
     scrapeOngoingFn: async () => [{ title: "Still Ongoing", slug: "still-ongoing/" }],
+    scrapeSearchFn: async () => [
+      { title: "Current Year Finished", slug: "fresh-fin", thumb: "f.jpg" },
+    ],
     scrapeCompletedFn: async (page) =>
       page === 1
         ? {
             items: [
               { title: "Anime Movie", slug: "anime-movie", day: "Tamat · 1 Eps", thumb: "m.jpg" },
-              { title: "Older Finished", slug: "older-fin", day: "Tamat · 12 Eps", thumb: "old.jpg" },
+              { title: "Old 2021 Archive", slug: "horimiya-2021", day: "Tamat · 13 Eps", thumb: "h.jpg" },
+              { title: "2004 Classic", slug: "nanoha-2004", day: "Tamat · 13 Eps", thumb: "n.jpg" },
             ],
           }
         : { items: [] },
     scrapeDetailFn: async (slug) => {
+      if (slug === "ex-ongoing-end") {
+        return {
+          title: "Ex Ongoing End",
+          slug: "ex-ongoing-end",
+          status: "Ongoing",
+          type: "TV",
+          year: "2026",
+          episode_count: 13,
+          episodes: [{ episode_title: "Episode 13 (End)", episode_id: "ex-13", date: "1 Desember, 2026" }],
+        };
+      }
       if (slug === "fresh-fin") {
         return {
-          title: "Freshly Finished",
+          title: "Current Year Finished",
           slug: "fresh-fin",
           status: "Completed",
           type: "TV",
@@ -878,15 +894,37 @@ test("scrapeRecentlyCompleted filters out ongoing series & 1-ep movies and sorts
           episodes: [{ episode_title: "Episode 12 (End)", episode_id: "ff-12", date: "2 Desember, 2026" }],
         };
       }
-      if (slug === "older-fin") {
+      if (slug === "still-ongoing") {
         return {
-          title: "Older Finished",
-          slug: "older-fin",
+          title: "Still Ongoing",
+          slug: "still-ongoing",
+          status: "Ongoing",
+          type: "TV",
+          year: "2026",
+          episode_count: 9,
+          episodes: [{ episode_title: "Episode 9", episode_id: "so-9", date: "2 Desember, 2026" }],
+        };
+      }
+      if (slug === "horimiya-2021") {
+        return {
+          title: "Old 2021 Archive",
+          slug: "horimiya-2021",
           status: "Completed",
           type: "TV",
-          year: "2024",
-          episode_count: 12,
-          episodes: [{ episode_title: "Episode 12", episode_id: "of-12", date: "10 Mei, 2026" }],
+          year: "2021",
+          episode_count: 13,
+          episodes: [{ episode_title: "Episode 13", episode_id: "h-13", date: "3 Desember, 2026" }],
+        };
+      }
+      if (slug === "nanoha-2004") {
+        return {
+          title: "2004 Classic",
+          slug: "nanoha-2004",
+          status: "Completed",
+          type: "TV",
+          year: "2004",
+          episode_count: 13,
+          episodes: [{ episode_title: "Episode 13", episode_id: "n-13", date: "3 Desember, 2026" }],
         };
       }
       return null;
@@ -895,7 +933,7 @@ test("scrapeRecentlyCompleted filters out ongoing series & 1-ep movies and sorts
 
   assert.deepEqual(
     items.map((x) => x.slug),
-    ["fresh-fin", "older-fin"]
+    ["fresh-fin", "ex-ongoing-end"]
   );
   assert.equal(items[0].day, "Baru Tamat · 12 Eps");
 });
