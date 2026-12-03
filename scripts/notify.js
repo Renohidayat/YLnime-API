@@ -4,6 +4,7 @@ const { BASE_URL } = require("../src/constant/config");
 const DEFAULT_API_BASE_URL = "https://ylnime-api.vercel.app";
 const STATE_DOC_PATH = "system/anime_notifier_state";
 const GLOBAL_TOPIC = "anime_updates";
+const GLOBAL_NOTIF_COLLECTION = "anime_notifications";
 const ANDROID_CHANNEL_ID = "nimexx_channel_premium_v1";
 const MAX_NOTIFS_PER_RUN = 5;
 const MAX_STORED_SLUGS = 100;
@@ -63,16 +64,21 @@ function topicForAnime(slug) {
  */
 function getWibContext(now = new Date()) {
   const wib = new Date(now.getTime() + WIB_OFFSET_MS);
+  const yesterdayWib = new Date(wib.getTime() - 24 * 60 * 60 * 1000);
   const todayIdx = wib.getUTCDay();
   const yesterdayIdx = (todayIdx + 6) % 7;
   const dayOfMonth = wib.getUTCDate();
   const monthName = MONTH_NAMES_ID[wib.getUTCMonth()];
   const year = wib.getUTCFullYear();
+  const yDay = yesterdayWib.getUTCDate();
+  const yMonth = MONTH_NAMES_ID[yesterdayWib.getUTCMonth()];
+  const yYear = yesterdayWib.getUTCFullYear();
 
   return {
     todayDay: DAY_NAMES_ID[todayIdx],
     yesterdayDay: DAY_NAMES_ID[yesterdayIdx],
     todayDateStr: `${dayOfMonth} ${monthName} ${year}`.toLowerCase(),
+    yesterdayDateStr: `${yDay} ${yMonth} ${yYear}`.toLowerCase(),
   };
 }
 
@@ -177,14 +183,18 @@ async function detectUpdates({
 
     candidates.forEach((item, idx) => {
       const detail = details[idx];
-      const latestEp = detail?.episodes?.[0] || null;
+      const episodes = Array.isArray(detail?.episodes) ? detail.episodes : [];
+      const latestEp = episodes[0] || null;
+      const isOngoingEpisodeBump =
+        episodes.length > 1 ||
+        /episode\s*([2-9]|\d{2,})/i.test(String(latestEp?.episode_title || ""));
       if (latestEp?.episode_id) {
         nextEpisodeBySlug[item.slug] = latestEp.episode_id;
       }
       notifiedInRun.add(item.slug);
       committedNewSlugs.push(item.slug);
       updates.push({
-        kind: "new_series",
+        kind: isOngoingEpisodeBump ? "new_episode" : "new_series",
         slug: item.slug,
         title: item.title || detail?.title || item.slug,
         thumb: resolveThumbUrl(item.thumb || detail?.thumb || ""),
@@ -261,11 +271,15 @@ async function detectUpdates({
 
     const isKnownChanged =
       Boolean(prevEpisodeId) && prevEpisodeId !== latestEp.episode_id;
-    const isReleasedTodayFirstSeen =
+    const normalizedDate = normalizeDateText(latestEp.date);
+    const isReleasedRecentlyFirstSeen =
       !prevEpisodeId &&
-      normalizeDateText(latestEp.date) === wibContext.todayDateStr;
+      Boolean(normalizedDate) &&
+      (normalizedDate === wibContext.todayDateStr ||
+        (wibContext.yesterdayDateStr &&
+          normalizedDate === wibContext.yesterdayDateStr));
 
-    if (isKnownChanged || isReleasedTodayFirstSeen) {
+    if (isKnownChanged || isReleasedRecentlyFirstSeen) {
       if (updates.length < MAX_NOTIFS_PER_RUN) {
         notifiedInRun.add(anime.slug);
         nextEpisodeBySlug[anime.slug] = latestEp.episode_id;
@@ -341,7 +355,7 @@ function buildFcmMessage(update) {
     condition: `'${GLOBAL_TOPIC}' in topics || '${animeTopic}' in topics`,
     notification,
     data: {
-      type: "new_episode",
+      type: update.kind === "new_series" ? "new_series" : "new_episode",
       endpoint: String(update.slug),
       animeEndpoint: String(update.slug),
       animeTitle: String(update.title),
@@ -354,6 +368,38 @@ function buildFcmMessage(update) {
       notification: androidNotification,
     },
   };
+}
+
+/**
+ * Write a global in-app notification feed item so users also see updates inside
+ * NotificationPage even if OS background FCM delivery or favorite matching missed it.
+ */
+async function writeGlobalAnimeNotification(FieldValue, db, update, dryRun) {
+  const docId = `${topicSafe(update.slug)}_${topicSafe(update.episodeId || "new")}`;
+  if (dryRun) {
+    console.log(`[dry-run] Would write global feed doc ${GLOBAL_NOTIF_COLLECTION}/${docId}`);
+    return docId;
+  }
+
+  await db
+    .collection(GLOBAL_NOTIF_COLLECTION)
+    .doc(docId)
+    .set(
+      {
+        type: update.kind === "new_series" ? "new_series" : "new_episode",
+        animeTitle: String(update.title || ""),
+        animeEndpoint: String(update.slug || ""),
+        episodeId: String(update.episodeId || ""),
+        episodeTitle: String(update.episodeTitle || ""),
+        thumbUrl: resolveThumbUrl(update.thumb),
+        message: update.episodeTitle
+          ? `${update.episodeTitle} telah rilis!`
+          : "Anime terbaru telah ditambahkan!",
+        timestamp: FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    );
+  return docId;
 }
 
 /**
@@ -411,8 +457,11 @@ async function writeFavoriteInAppNotifications(FieldValue, db, update, dryRun) {
   return uids.length;
 }
 
-async function run() {
-  const dryRun = process.argv.includes("--dry-run");
+async function run(options = {}) {
+  const dryRun =
+    typeof options.dryRun === "boolean"
+      ? options.dryRun
+      : process.argv.includes("--dry-run");
   const apiBase = (process.env.YLNIME_API_BASE_URL || DEFAULT_API_BASE_URL).replace(
     /\/+$/,
     ""
@@ -466,7 +515,7 @@ async function run() {
     scheduleGroups.length === 0
   ) {
     console.warn("[notify] Empty response from API; skipping state update.");
-    return;
+    return { ok: false, skipped: true, reason: "empty_api_response", updates: [] };
   }
 
   const stateData = stateSnap.exists ? stateSnap.data() || {} : {};
@@ -514,6 +563,15 @@ async function run() {
     }
 
     try {
+      await writeGlobalAnimeNotification(FieldValue, db, update, dryRun);
+    } catch (globalErr) {
+      console.warn(
+        `[notify] Global anime_notifications write failed for ${update.slug}:`,
+        globalErr.message
+      );
+    }
+
+    try {
       const inAppCount = await writeFavoriteInAppNotifications(
         FieldValue,
         db,
@@ -543,6 +601,18 @@ async function run() {
       { merge: true }
     );
   }
+
+  return {
+    ok: true,
+    isFirstRun,
+    sentCount: updates.length,
+    updates: updates.map((u) => ({
+      kind: u.kind,
+      slug: u.slug,
+      title: u.title,
+      episodeId: u.episodeId,
+    })),
+  };
 }
 
 if (require.main === module) {
@@ -561,4 +631,6 @@ module.exports = {
   detectUpdates,
   buildFcmMessage,
   parseServiceAccount,
+  writeGlobalAnimeNotification,
+  run,
 };

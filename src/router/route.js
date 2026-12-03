@@ -41,4 +41,8 @@ router.get(
 // Image proxy endpoint (sets 7-day Cache-Control header in handler)
 router.get("/api/v1/proxy-image", controller.proxyImage);
 
+// Authenticated notifier endpoint for external / Vercel HTTP cron schedulers
+router.get("/api/v1/cron/notify", controller.triggerCronNotify);
+router.post("/api/v1/cron/notify", controller.triggerCronNotify);
+
 module.exports = router;

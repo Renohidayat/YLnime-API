@@ -1,4 +1,5 @@
 const axios = require("axios");
+const crypto = require("crypto");
 const dns = require("dns");
 const http = require("http");
 const https = require("https");
@@ -491,6 +492,77 @@ function isRefreshRequested(req) {
   );
 }
 
+let activeNotifyPromise = null;
+
+function constantTimeSecretMatch(provided, expected) {
+  if (!provided || !expected) return false;
+  const hashA = crypto.createHash("sha256").update(String(provided)).digest();
+  const hashB = crypto.createHash("sha256").update(String(expected)).digest();
+  return crypto.timingSafeEqual(hashA, hashB);
+}
+
+async function triggerCronNotify(req, res) {
+  res.set("Cache-Control", "no-store");
+  try {
+    const expectedSecret = String(process.env.CRON_SECRET || "").trim();
+    if (!expectedSecret) {
+      return res.status(503).json({
+        status: false,
+        message: "CRON_SECRET is not configured on this server",
+        data: null,
+      });
+    }
+
+    const authHeader = String(req.headers.authorization || "");
+    const bearer = authHeader.startsWith("Bearer ")
+      ? authHeader.slice(7).trim()
+      : "";
+    const provided =
+      bearer ||
+      String(req.headers["x-cron-secret"] || "").trim() ||
+      String((req.query && req.query.secret) || "").trim();
+
+    if (!constantTimeSecretMatch(provided, expectedSecret)) {
+      return res.status(401).json({
+        status: false,
+        message: "Unauthorized cron trigger",
+        data: null,
+      });
+    }
+
+    if (!String(process.env.FIREBASE_SERVICE_ACCOUNT || "").trim()) {
+      return res.status(503).json({
+        status: false,
+        message: "FIREBASE_SERVICE_ACCOUNT is not configured on this server",
+        data: null,
+      });
+    }
+
+    const dryRun = Boolean(req.query && req.query.dry === "1");
+    if (!activeNotifyPromise) {
+      const { run } = require("../../scripts/notify");
+      activeNotifyPromise = run({ dryRun }).finally(() => {
+        activeNotifyPromise = null;
+      });
+    }
+    const result = await activeNotifyPromise;
+    return res.status(200).json({
+      status: true,
+      message: "success",
+      data: result || { ok: true },
+    });
+  } catch (error) {
+    console.error("[triggerCronNotify]", error.message);
+    if (!res.headersSent) {
+      return res.status(500).json({
+        status: false,
+        message: "Failed to run anime notifier",
+        data: null,
+      });
+    }
+  }
+}
+
 module.exports = {
   getApiInfo,
   getHealth,
@@ -563,4 +635,5 @@ module.exports = {
   ),
   proxyImage,
   isPrivateOrLocalHost,
+  triggerCronNotify,
 };

@@ -1,5 +1,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const http = require("node:http");
+const app = require("../index");
 const {
   topicSafe,
   topicForAnime,
@@ -7,6 +9,7 @@ const {
   normalizeDateText,
   detectUpdates,
   buildFcmMessage,
+  writeGlobalAnimeNotification,
 } = require("../scripts/notify");
 
 test("topicForAnime sanitizes slugs identically to Flutter FavoriteService", () => {
@@ -24,6 +27,7 @@ test("getWibContext computes Indonesian WIB weekday and date string correctly", 
   assert.equal(ctx.todayDay, "Senin");
   assert.equal(ctx.yesterdayDay, "Minggu");
   assert.equal(ctx.todayDateStr, "30 november 2026");
+  assert.equal(ctx.yesterdayDateStr, "29 november 2026");
   assert.equal(normalizeDateText("30 November, 2026"), "30 november 2026");
 });
 
@@ -170,4 +174,83 @@ test("detectUpdates checks latest and ongoing episode bumps even without schedul
   assert.equal(followUp.updates[0].kind, "new_episode");
   assert.equal(followUp.updates[0].slug, "unsched");
   assert.equal(followUp.nextEpisodeBySlug["unsched"], "ep-12");
+});
+
+test("detectUpdates distinguishes multi-episode bumps and catches delayed yesterday releases", async () => {
+  const result = await detectUpdates({
+    latestItems: [
+      { title: "Ongoing Series", slug: "ongoing-10", thumb: "https://img/o.jpg" },
+    ],
+    scheduleGroups: [
+      {
+        day: "Rabu",
+        anime_list: [{ title: "Delayed Yesterday", slug: "yest-ep", thumb: "" }],
+      },
+    ],
+    existingSlugs: [],
+    existingEpisodeBySlug: {},
+    wibContext: {
+      todayDay: "Kamis",
+      yesterdayDay: "Rabu",
+      todayDateStr: "3 desember 2026",
+      yesterdayDateStr: "2 desember 2026",
+    },
+    fetchDetailFn: async (slug) => {
+      if (slug === "ongoing-10") {
+        return {
+          episodes: [
+            { episode_id: "o-10", episode_title: "Episode 10", date: "3 Desember, 2026" },
+            { episode_id: "o-9", episode_title: "Episode 9", date: "26 November, 2026" },
+          ],
+        };
+      }
+      return {
+        episodes: [{ episode_id: "y-9", episode_title: "Episode 9", date: "2 Desember, 2026" }],
+      };
+    },
+    isFirstRun: false,
+  });
+
+  assert.equal(result.updates.length, 2);
+  assert.equal(result.updates[0].kind, "new_episode");
+  assert.equal(result.updates[1].slug, "yest-ep");
+
+  const docId = await writeGlobalAnimeNotification(null, null, result.updates[0], true);
+  assert.equal(docId, "ongoing_10_o_10");
+});
+
+test("/api/v1/cron/notify enforces CRON_SECRET and handles missing env safely", async () => {
+  const prevSecret = process.env.CRON_SECRET;
+  const server = app.listen(0);
+  const { port } = server.address();
+
+  const requestStatus = (path, headers = {}) =>
+    new Promise((resolve, reject) => {
+      const req = http.get(
+        { hostname: "127.0.0.1", port, path, headers },
+        (res) => {
+          res.resume();
+          resolve(res.statusCode);
+        }
+      );
+      req.on("error", reject);
+    });
+
+  try {
+    delete process.env.CRON_SECRET;
+    assert.equal(await requestStatus("/api/v1/cron/notify"), 503);
+
+    process.env.CRON_SECRET = "super-secret-cron";
+    assert.equal(await requestStatus("/api/v1/cron/notify"), 401);
+    assert.equal(
+      await requestStatus("/api/v1/cron/notify", {
+        Authorization: "Bearer wrong-secret",
+      }),
+      401
+    );
+  } finally {
+    if (prevSecret === undefined) delete process.env.CRON_SECRET;
+    else process.env.CRON_SECRET = prevSecret;
+    server.close();
+  }
 });
