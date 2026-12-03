@@ -11,6 +11,11 @@ router.get("/health", controller.getHealth);
 // Dynamic endpoints (10 minutes cache)
 router.get("/api/v1/ongoing", cacheMiddleware(600), controller.getOngoing);
 router.get("/api/v1/completed", cacheMiddleware(600), controller.getCompleted);
+router.get(
+  "/api/v1/recently-completed",
+  cacheMiddleware(3600),
+  controller.getRecentlyCompleted
+);
 router.get("/api/v1/movie", cacheMiddleware(600), controller.getMovie);
 router.get("/api/v1/latest", cacheMiddleware(600), controller.getLatest);
 router.get("/api/v1/popular", cacheMiddleware(600), controller.getPopular);

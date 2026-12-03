@@ -13,6 +13,7 @@ const {
 } = require("../constant/config");
 const { scrapeOngoing } = require("../scraper/ongoing");
 const { scrapeCompleted } = require("../scraper/completed");
+const { scrapeRecentlyCompleted } = require("../scraper/recentlyCompleted");
 const { scrapeMovie } = require("../scraper/movie");
 const { scrapeLatest } = require("../scraper/latest");
 const { scrapeSchedule } = require("../scraper/schedule");
@@ -92,6 +93,7 @@ function getApiInfo(req, res) {
           health: "/health",
           ongoing: "/api/v1/ongoing",
           completed: "/api/v1/completed?page=1",
+          recentlyCompleted: "/api/v1/recently-completed",
           movie: "/api/v1/movie",
           latest: "/api/v1/latest?page=1",
           popular: "/api/v1/popular?period=all",
@@ -575,6 +577,11 @@ module.exports = {
     "getCompleted",
     (req) => scrapeCompleted(req.query.page),
     "Failed to fetch completed anime"
+  ),
+  getRecentlyCompleted: handleEndpoint(
+    "getRecentlyCompleted",
+    (req) => scrapeRecentlyCompleted({ forceRefresh: isRefreshRequested(req) }),
+    "Failed to fetch recently completed anime"
   ),
   getMovie: handleEndpoint(
     "getMovie",

@@ -5,6 +5,7 @@ const DEFAULT_API_BASE_URL = "https://ylnime-api.vercel.app";
 const STATE_DOC_PATH = "system/anime_notifier_state";
 const GLOBAL_TOPIC = "anime_updates";
 const GLOBAL_NOTIF_COLLECTION = "anime_notifications";
+const RECENTLY_COMPLETED_COLLECTION = "recently_completed_anime";
 const ANDROID_CHANNEL_ID = "nimexx_channel_premium_v1";
 const MAX_NOTIFS_PER_RUN = 5;
 const MAX_STORED_SLUGS = 100;
@@ -152,13 +153,17 @@ async function detectUpdates({
   scheduleGroups = [],
   existingSlugs = [],
   existingEpisodeBySlug = {},
+  existingCompletedSlugs = [],
   wibContext = getWibContext(),
   fetchDetailFn,
   isFirstRun = false,
 }) {
   const seenSlugSet = new Set(existingSlugs.filter(Boolean));
+  const seenCompletedSet = new Set(existingCompletedSlugs.filter(Boolean));
   const nextEpisodeBySlug = { ...existingEpisodeBySlug };
   const updates = [];
+  const completedUpdates = [];
+  const committedCompletedSlugs = [];
   const notifiedInRun = new Set();
   const committedNewSlugs = [];
 
@@ -264,6 +269,37 @@ async function detectUpdates({
     if (!latestEp?.episode_id) return;
 
     const prevEpisodeId = existingEpisodeBySlug[anime.slug];
+    const detailStatus = String(detail?.status || "").trim().toLowerCase();
+    const detailType = String(detail?.type || "").trim().toLowerCase();
+    const isFinalEpTitle = /\((end|tamat)\)|\btamat\b/i.test(
+      String(latestEp.episode_title || "")
+    );
+    const epCount =
+      Number(detail?.episode_count) ||
+      (Array.isArray(detail?.episodes) ? detail.episodes.length : 0);
+
+    if (
+      !isFirstRun &&
+      detailType !== "movie" &&
+      epCount > 1 &&
+      !seenCompletedSet.has(anime.slug) &&
+      (detailStatus === "completed" || isFinalEpTitle)
+    ) {
+      seenCompletedSet.add(anime.slug);
+      committedCompletedSlugs.push(anime.slug);
+      completedUpdates.push({
+        slug: anime.slug,
+        title: anime.title || detail?.title || anime.slug,
+        thumb: resolveThumbUrl(anime.thumb || detail?.thumb || ""),
+        episodeCount: epCount,
+        lastEpisodeId: latestEp.episode_id,
+        lastEpisodeTitle: latestEp.episode_title || "",
+        lastEpisodeDate: latestEp.date || "",
+        year: detail?.year || "",
+        completedAtMs: Date.now(),
+      });
+    }
+
     if (isFirstRun || notifiedInRun.has(anime.slug)) {
       nextEpisodeBySlug[anime.slug] = latestEp.episode_id;
       return;
@@ -285,6 +321,7 @@ async function detectUpdates({
         nextEpisodeBySlug[anime.slug] = latestEp.episode_id;
         updates.push({
           kind: "new_episode",
+          isCompletedFinal: detailStatus === "completed" || isFinalEpTitle,
           slug: anime.slug,
           title: anime.title || detail?.title || anime.slug,
           thumb: resolveThumbUrl(anime.thumb || detail?.thumb || ""),
@@ -299,9 +336,15 @@ async function detectUpdates({
     nextEpisodeBySlug[anime.slug] = latestEp.episode_id;
   });
 
+  const nextCompletedSlugs = Array.from(
+    new Set([...committedCompletedSlugs, ...existingCompletedSlugs.filter(Boolean)])
+  ).slice(0, MAX_STORED_SLUGS);
+
   return {
     updates,
+    completedUpdates,
     nextSlugs,
+    nextCompletedSlugs,
     nextEpisodeBySlug,
   };
 }
@@ -333,7 +376,9 @@ function buildFcmMessage(update) {
       ? `Episode Baru: ${update.title}`
       : `Anime Terbaru: ${update.title}`;
   const body = update.episodeTitle
-    ? `${update.episodeTitle} sudah tersedia di Nimexx!`
+    ? update.isCompletedFinal
+      ? `${update.episodeTitle} telah rilis (Tamat)!`
+      : `${update.episodeTitle} sudah tersedia di Nimexx!`
     : "Sudah bisa ditonton sekarang di Nimexx!";
   const imageUrl = resolveThumbUrl(update.thumb);
 
@@ -396,6 +441,39 @@ async function writeGlobalAnimeNotification(FieldValue, db, update, dryRun) {
           ? `${update.episodeTitle} telah rilis!`
           : "Anime terbaru telah ditambahkan!",
         timestamp: FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    );
+  return docId;
+}
+
+/**
+ * Record ongoing series that recently finished airing into Firestore `recently_completed_anime`.
+ */
+async function writeRecentlyCompletedEntry(FieldValue, db, entry, dryRun) {
+  const docId = topicSafe(entry.slug);
+  if (dryRun) {
+    console.log(
+      `[dry-run] Would write ${RECENTLY_COMPLETED_COLLECTION}/${docId}`
+    );
+    return docId;
+  }
+
+  await db
+    .collection(RECENTLY_COMPLETED_COLLECTION)
+    .doc(docId)
+    .set(
+      {
+        title: String(entry.title || ""),
+        slug: String(entry.slug || ""),
+        thumb: resolveThumbUrl(entry.thumb),
+        episodeCount: Number(entry.episodeCount) || 0,
+        lastEpisodeId: String(entry.lastEpisodeId || ""),
+        lastEpisodeTitle: String(entry.lastEpisodeTitle || ""),
+        lastEpisodeDate: String(entry.lastEpisodeDate || ""),
+        year: String(entry.year || ""),
+        completedAtMs: Number(entry.completedAtMs) || Date.now(),
+        detectedAt: FieldValue.serverTimestamp(),
       },
       { merge: true }
     );
@@ -521,12 +599,21 @@ async function run(options = {}) {
   const stateData = stateSnap.exists ? stateSnap.data() || {} : {};
   const isFirstRun = !stateSnap.exists;
 
-  const { updates, nextSlugs, nextEpisodeBySlug } = await detectUpdates({
+  const {
+    updates,
+    completedUpdates,
+    nextSlugs,
+    nextCompletedSlugs,
+    nextEpisodeBySlug,
+  } = await detectUpdates({
     latestItems,
     ongoingItems,
     scheduleGroups,
     existingSlugs: Array.isArray(stateData.last_seen_slugs)
       ? stateData.last_seen_slugs
+      : [],
+    existingCompletedSlugs: Array.isArray(stateData.last_completed_slugs)
+      ? stateData.last_completed_slugs
       : [],
     existingEpisodeBySlug:
       stateData.last_episode_by_slug &&
@@ -591,10 +678,22 @@ async function run(options = {}) {
     }
   }
 
+  for (const completed of completedUpdates || []) {
+    try {
+      await writeRecentlyCompletedEntry(FieldValue, db, completed, dryRun);
+    } catch (compErr) {
+      console.warn(
+        `[notify] Failed saving recently_completed_anime for ${completed.slug}:`,
+        compErr.message
+      );
+    }
+  }
+
   if (!dryRun) {
     await db.doc(STATE_DOC_PATH).set(
       {
         last_seen_slugs: nextSlugs,
+        last_completed_slugs: nextCompletedSlugs,
         last_episode_by_slug: nextEpisodeBySlug,
         updated_at: FieldValue.serverTimestamp(),
       },
@@ -632,5 +731,6 @@ module.exports = {
   buildFcmMessage,
   parseServiceAccount,
   writeGlobalAnimeNotification,
+  writeRecentlyCompletedEntry,
   run,
 };

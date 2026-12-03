@@ -24,6 +24,10 @@ const {
   classifyStreamType,
 } = require("../src/scraper/episode");
 const { scrapeDetail } = require("../src/scraper/detail");
+const {
+  scrapeRecentlyCompleted,
+  parseIndonesianDateMs,
+} = require("../src/scraper/recentlyCompleted");
 const { scrapePopular } = require("../src/scraper/popular");
 const {
   cleanAnimeSearchTitle,
@@ -840,4 +844,83 @@ test("cacheMiddleware bypasses memory cache and sets no-store when refresh=1 is 
   assert.equal(hits, 2);
   assert.match(r3.headers["Cache-Control"], /no-store/);
   clearResponseCache();
+});
+
+test("scrapeRecentlyCompleted filters out ongoing series & 1-ep movies and sorts newest first", async () => {
+  assert.equal(parseIndonesianDateMs("30 November, 2026") > parseIndonesianDateMs("12 Mei, 2026"), true);
+
+  const items = await scrapeRecentlyCompleted({
+    scrapeLatestFn: async () => ({
+      items: [
+        { title: "Still Ongoing", slug: "still-ongoing", day: "", thumb: "o.jpg" },
+        { title: "Freshly Finished", slug: "fresh-fin", day: "", thumb: "f.jpg" },
+      ],
+    }),
+    scrapeOngoingFn: async () => [{ title: "Still Ongoing", slug: "still-ongoing/" }],
+    scrapeCompletedFn: async (page) =>
+      page === 1
+        ? {
+            items: [
+              { title: "Anime Movie", slug: "anime-movie", day: "Tamat · 1 Eps", thumb: "m.jpg" },
+              { title: "Older Finished", slug: "older-fin", day: "Tamat · 12 Eps", thumb: "old.jpg" },
+            ],
+          }
+        : { items: [] },
+    scrapeDetailFn: async (slug) => {
+      if (slug === "fresh-fin") {
+        return {
+          title: "Freshly Finished",
+          slug: "fresh-fin",
+          status: "Completed",
+          type: "TV",
+          year: "2026",
+          episode_count: 12,
+          episodes: [{ episode_title: "Episode 12 (End)", episode_id: "ff-12", date: "2 Desember, 2026" }],
+        };
+      }
+      if (slug === "older-fin") {
+        return {
+          title: "Older Finished",
+          slug: "older-fin",
+          status: "Completed",
+          type: "TV",
+          year: "2024",
+          episode_count: 12,
+          episodes: [{ episode_title: "Episode 12", episode_id: "of-12", date: "10 Mei, 2026" }],
+        };
+      }
+      return null;
+    },
+  });
+
+  assert.deepEqual(
+    items.map((x) => x.slug),
+    ["fresh-fin", "older-fin"]
+  );
+  assert.equal(items[0].day, "Baru Tamat · 12 Eps");
+});
+
+test("scrapeDetail falls back to trailing-slash slug variant when unsuffixed 404s", async () => {
+  clearFetchCache();
+  const originalGet = axios.get;
+  try {
+    axios.get = async (url) => {
+      if (url.includes("hiroya-sub-indo%2F")) {
+        return {
+          status: 200,
+          data: '<html><body><div class="col-md-9"><h1>Horimiya</h1><span class="fw-bold fs-6">Completed</span><span class="border border-secondary px-2 py-1">TV</span></div><a href="?series=hiroya-sub-indo/&episode=1"><span>Episode 1</span></a></body></html>',
+        };
+      }
+      return {
+        status: 200,
+        data: `<html><body><div>Empty</div>${" ".repeat(120)}</body></html>`,
+      };
+    };
+    const detail = await scrapeDetail("hiroya-sub-indo");
+    assert.equal(detail.title, "Horimiya");
+    assert.equal(detail.slug, "hiroya-sub-indo/");
+  } finally {
+    axios.get = originalGet;
+    clearFetchCache();
+  }
 });

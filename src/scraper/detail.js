@@ -127,6 +127,7 @@ async function scrapeDetail(slug, options = {}) {
       };
     };
 
+    let resolvedSlug = cleanSlug;
     let html = await fetchPage(url, 3600, {
       forceRefresh: Boolean(options && options.forceRefresh),
     });
@@ -136,6 +137,24 @@ async function scrapeDetail(slug, options = {}) {
       evictFetchCache(url);
       html = await fetchPage(url, 3600, { forceRefresh: true });
       parsed = parseDetailDom(html);
+      if (!parsed.title && parsed.episodes.length === 0) {
+        const altSlug = cleanSlug.endsWith("/")
+          ? cleanSlug.slice(0, -1)
+          : `${cleanSlug}/`;
+        if (altSlug) {
+          const altUrl = `${BASE_URL}/?series=${encodeURIComponent(altSlug)}`;
+          const altHtml = await fetchPage(altUrl, 3600, {
+            forceRefresh: Boolean(options && options.forceRefresh),
+          });
+          const altParsed = parseDetailDom(altHtml);
+          if (altParsed.title || altParsed.episodes.length > 0) {
+            resolvedSlug = altSlug;
+            parsed = altParsed;
+          } else {
+            evictFetchCache(altUrl);
+          }
+        }
+      }
       if (!parsed.title && parsed.episodes.length === 0) {
         evictFetchCache(url);
         const err = new Error("Anime series not found");
@@ -149,7 +168,7 @@ async function scrapeDetail(slug, options = {}) {
 
     return {
       title,
-      slug: cleanSlug,
+      slug: resolvedSlug,
       thumb,
       status,
       type,

@@ -10,6 +10,7 @@ const {
   detectUpdates,
   buildFcmMessage,
   writeGlobalAnimeNotification,
+  writeRecentlyCompletedEntry,
 } = require("../scripts/notify");
 
 test("topicForAnime sanitizes slugs identically to Flutter FavoriteService", () => {
@@ -253,4 +254,48 @@ test("/api/v1/cron/notify enforces CRON_SECRET and handles missing env safely", 
     else process.env.CRON_SECRET = prevSecret;
     server.close();
   }
+});
+
+test("detectUpdates captures finished ex-ongoing series into completedUpdates without duplicates", async () => {
+  const res = await detectUpdates({
+    latestItems: [],
+    ongoingItems: [
+      { title: "Frieren S2", slug: "frieren-s2", thumb: "https://img/f.jpg" },
+      { title: "Already Recorded", slug: "already-done", thumb: "" },
+    ],
+    scheduleGroups: [],
+    existingSlugs: [],
+    existingCompletedSlugs: ["already-done"],
+    existingEpisodeBySlug: {
+      "frieren-s2": "ep-11",
+      "already-done": "ep-12",
+    },
+    wibContext: { todayDay: "Kamis", yesterdayDay: "Rabu", todayDateStr: "3 desember 2026" },
+    fetchDetailFn: async (slug) =>
+      slug === "frieren-s2"
+        ? {
+            title: "Frieren S2",
+            status: "Completed",
+            type: "TV",
+            year: "2026",
+            episode_count: 12,
+            episodes: [{ episode_id: "ep-12", episode_title: "Episode 12 (End)", date: "3 Desember, 2026" }],
+          }
+        : {
+            title: "Already Recorded",
+            status: "Completed",
+            type: "TV",
+            episode_count: 12,
+            episodes: [{ episode_id: "ep-12", episode_title: "Episode 12 (End)" }],
+          },
+    isFirstRun: false,
+  });
+
+  assert.equal(res.completedUpdates.length, 1);
+  assert.equal(res.completedUpdates[0].slug, "frieren-s2");
+  assert.equal(res.updates[0].isCompletedFinal, true);
+  assert.match(buildFcmMessage(res.updates[0]).notification.body, /\(Tamat\)/);
+
+  const compDocId = await writeRecentlyCompletedEntry(null, null, res.completedUpdates[0], true);
+  assert.equal(compDocId, "frieren_s2");
 });
