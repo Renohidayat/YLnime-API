@@ -1,5 +1,5 @@
 const axios = require("axios");
-const { BASE_URL } = require("../src/constant/config");
+const { BASE_URL, IS_VERCEL } = require("../src/constant/config");
 
 const DEFAULT_API_BASE_URL = "https://ylnime-api.vercel.app";
 const STATE_DOC_PATH = "system/anime_notifier_state";
@@ -11,7 +11,9 @@ const MAX_NOTIFS_PER_RUN = 5;
 const MAX_STORED_SLUGS = 100;
 const MAX_LATEST_EPISODE_CHECKS = 15;
 const MAX_ONGOING_EPISODE_CHECKS = 30;
-const DETAIL_CONCURRENCY = 5;
+const DETAIL_CONCURRENCY = IS_VERCEL ? 6 : 5;
+const VERCEL_CRON_SOFT_BUDGET_MS = 6500;
+const VERCEL_MAX_EPISODE_CHECKS = 18;
 
 const WIB_OFFSET_MS = 7 * 60 * 60 * 1000;
 const DAY_NAMES_ID = [
@@ -104,12 +106,15 @@ function normalizeDateText(rawDate) {
  * @param {(item: T) => Promise<R>} mapper Async worker
  * @returns {Promise<Array<R>>}
  */
-async function mapWithConcurrency(items, concurrency, mapper) {
-  const results = new Array(items.length);
+async function mapWithConcurrency(items, concurrency, mapper, deadlineAt = Infinity) {
+  const results = new Array(items.length).fill(null);
   let cursor = 0;
 
   async function worker() {
     while (cursor < items.length) {
+      if (Date.now() >= deadlineAt) {
+        return;
+      }
       const idx = cursor++;
       results[idx] = await mapper(items[idx]);
     }
@@ -118,6 +123,40 @@ async function mapWithConcurrency(items, concurrency, mapper) {
   const workerCount = Math.min(concurrency, items.length);
   await Promise.all(Array.from({ length: workerCount }, () => worker()));
   return results;
+}
+
+/**
+ * Extract 4-digit release year integer from metadata string (0 when unknown).
+ * @param {string|number} rawYear Raw year string
+ * @returns {number}
+ */
+function extractReleaseYear(rawYear) {
+  const match = String(rawYear || "").match(/(?:19|20)\d{2}/);
+  return match ? Number.parseInt(match[0], 10) : 0;
+}
+
+/**
+ * Perform HTTP GET with bounded retry on transient 429/5xx or network timeout.
+ */
+async function httpGetWithRetry(httpClient, path, params, maxRetries = 2) {
+  let lastError = null;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      return await httpClient.get(path, { params });
+    } catch (err) {
+      lastError = err;
+      const status = err?.response?.status || 0;
+      const retryable =
+        !status || status === 408 || status === 429 || status >= 500;
+      if (!retryable || attempt >= maxRetries) {
+        throw err;
+      }
+      await new Promise((resolve) =>
+        setTimeout(resolve, 400 * (attempt + 1))
+      );
+    }
+  }
+  throw lastError;
 }
 
 /**
@@ -157,6 +196,9 @@ async function detectUpdates({
   wibContext = getWibContext(),
   fetchDetailFn,
   isFirstRun = false,
+  currentYear = new Date().getFullYear(),
+  maxEpisodeChecks = Infinity,
+  deadlineAt = Infinity,
 }) {
   const seenSlugSet = new Set(existingSlugs.filter(Boolean));
   const seenCompletedSet = new Set(existingCompletedSlugs.filter(Boolean));
@@ -250,7 +292,10 @@ async function detectUpdates({
     }
   }
 
-  const episodeCandidates = Array.from(activeCandidateMap.values());
+  const episodeCandidates = Array.from(activeCandidateMap.values()).slice(
+    0,
+    maxEpisodeChecks
+  );
   const candidateDetails = await mapWithConcurrency(
     episodeCandidates,
     DETAIL_CONCURRENCY,
@@ -260,7 +305,8 @@ async function detectUpdates({
       } catch {
         return null;
       }
-    }
+    },
+    deadlineAt
   );
 
   episodeCandidates.forEach((anime, idx) => {
@@ -271,6 +317,9 @@ async function detectUpdates({
     const prevEpisodeId = existingEpisodeBySlug[anime.slug];
     const detailStatus = String(detail?.status || "").trim().toLowerCase();
     const detailType = String(detail?.type || "").trim().toLowerCase();
+    const releaseYear = extractReleaseYear(detail?.year);
+    const isRecentReleaseYear =
+      releaseYear === 0 || releaseYear >= currentYear - 1;
     const isFinalEpTitle = /\((end|tamat)\)|\btamat\b/i.test(
       String(latestEp.episode_title || "")
     );
@@ -282,6 +331,7 @@ async function detectUpdates({
       !isFirstRun &&
       detailType !== "movie" &&
       epCount > 1 &&
+      isRecentReleaseYear &&
       !seenCompletedSet.has(anime.slug) &&
       (detailStatus === "completed" || isFinalEpTitle)
     ) {
@@ -540,6 +590,7 @@ async function run(options = {}) {
     typeof options.dryRun === "boolean"
       ? options.dryRun
       : process.argv.includes("--dry-run");
+  const inProcess = Boolean(options.inProcess);
   const apiBase = (process.env.YLNIME_API_BASE_URL || DEFAULT_API_BASE_URL).replace(
     /\/+$/,
     ""
@@ -559,33 +610,74 @@ async function run(options = {}) {
   const db = getFirestore();
   const messaging = getMessaging();
 
-  const httpClient = axios.create({
-    baseURL: apiBase,
-    timeout: 15000,
-    headers: { Accept: "application/json" },
-  });
+  let latestItems = [];
+  let ongoingItems = [];
+  let scheduleGroups = [];
+  let fetchDetailFn;
+  let stateSnap;
 
-  const refreshParams = { refresh: "1", _t: String(Date.now()) };
-  const [latestRes, ongoingRes, scheduleRes, stateSnap] = await Promise.all([
-    httpClient.get("/api/v1/latest", { params: refreshParams }),
-    httpClient
-      .get("/api/v1/ongoing", { params: refreshParams })
-      .catch(() => ({ data: { data: [] } })),
-    httpClient
-      .get("/api/v1/schedule", { params: refreshParams })
-      .catch(() => ({ data: { data: [] } })),
-    db.doc(STATE_DOC_PATH).get(),
-  ]);
+  const softBudgetMs = inProcess && IS_VERCEL
+    ? VERCEL_CRON_SOFT_BUDGET_MS
+    : Number(options.deadlineBudgetMs || 120000);
+  const deadlineAt = Date.now() + softBudgetMs;
 
-  const latestItems = Array.isArray(latestRes.data?.data)
-    ? latestRes.data.data
-    : [];
-  const ongoingItems = Array.isArray(ongoingRes.data?.data)
-    ? ongoingRes.data.data
-    : [];
-  const scheduleGroups = Array.isArray(scheduleRes.data?.data)
-    ? scheduleRes.data.data
-    : [];
+  if (inProcess) {
+    const { scrapeLatest } = require("../src/scraper/latest");
+    const { scrapeOngoing } = require("../src/scraper/ongoing");
+    const { scrapeSchedule } = require("../src/scraper/schedule");
+    const { scrapeDetail } = require("../src/scraper/detail");
+
+    const [latestData, ongoingData, scheduleData, snap] = await Promise.all([
+      scrapeLatest(1, { forceRefresh: true }).catch(() => ({ items: [] })),
+      scrapeOngoing({ forceRefresh: true }).catch(() => []),
+      scrapeSchedule({ forceRefresh: true }).catch(() => []),
+      db.doc(STATE_DOC_PATH).get(),
+    ]);
+
+    latestItems = Array.isArray(latestData?.items) ? latestData.items : [];
+    ongoingItems = Array.isArray(ongoingData) ? ongoingData : [];
+    scheduleGroups = Array.isArray(scheduleData) ? scheduleData : [];
+    stateSnap = snap;
+    fetchDetailFn = async (slug) => {
+      const clean = slug.replace(/\/+$/, "");
+      return scrapeDetail(clean, { forceRefresh: true });
+    };
+  } else {
+    const httpClient = axios.create({
+      baseURL: apiBase,
+      timeout: 20000,
+      headers: { Accept: "application/json" },
+    });
+
+    const refreshParams = { refresh: "1", _t: String(Date.now()) };
+    const [latestRes, ongoingRes, scheduleRes, snap] = await Promise.all([
+      httpGetWithRetry(httpClient, "/api/v1/latest", refreshParams),
+      httpGetWithRetry(httpClient, "/api/v1/ongoing", refreshParams).catch(() => ({
+        data: { data: [] },
+      })),
+      httpGetWithRetry(httpClient, "/api/v1/schedule", refreshParams).catch(() => ({
+        data: { data: [] },
+      })),
+      db.doc(STATE_DOC_PATH).get(),
+    ]);
+
+    latestItems = Array.isArray(latestRes.data?.data) ? latestRes.data.data : [];
+    ongoingItems = Array.isArray(ongoingRes.data?.data) ? ongoingRes.data.data : [];
+    scheduleGroups = Array.isArray(scheduleRes.data?.data)
+      ? scheduleRes.data.data
+      : [];
+    stateSnap = snap;
+    fetchDetailFn = async (slug) => {
+      const clean = slug.replace(/\/+$/, "");
+      const res = await httpGetWithRetry(
+        httpClient,
+        `/api/v1/detail/${encodeURIComponent(clean)}`,
+        refreshParams,
+        1
+      );
+      return res.data?.data || null;
+    };
+  }
 
   if (
     latestItems.length === 0 &&
@@ -621,15 +713,11 @@ async function run(options = {}) {
         ? stateData.last_episode_by_slug
         : {},
     wibContext: getWibContext(),
-    fetchDetailFn: async (slug) => {
-      const clean = slug.replace(/\/+$/, "");
-      const res = await httpClient.get(
-        `/api/v1/detail/${encodeURIComponent(clean)}`,
-        { params: refreshParams }
-      );
-      return res.data?.data || null;
-    },
+    fetchDetailFn,
     isFirstRun,
+    maxEpisodeChecks:
+      inProcess && IS_VERCEL ? VERCEL_MAX_EPISODE_CHECKS : Infinity,
+    deadlineAt,
   });
 
   if (isFirstRun) {
@@ -726,6 +814,7 @@ module.exports = {
   topicForAnime,
   getWibContext,
   normalizeDateText,
+  extractReleaseYear,
   resolveThumbUrl,
   detectUpdates,
   buildFcmMessage,

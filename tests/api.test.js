@@ -831,10 +831,10 @@ test("cacheMiddleware bypasses memory cache and sets no-store when refresh=1 is 
   });
   assert.equal(hits, 1);
 
-  // Request with ?refresh=1 bypasses cache and enforces no-store
+  // Request with ?refresh=1 bypasses cache, enforces no-store, and warms canonical cache
   const r3 = makeRes();
   mw(
-    { method: "GET", originalUrl: "/api/v1/latest?refresh=1", query: { refresh: "1" } },
+    { method: "GET", originalUrl: "/api/v1/latest?refresh=1&_t=999", query: { refresh: "1", _t: "999" } },
     r3,
     () => {
       hits++;
@@ -843,6 +843,21 @@ test("cacheMiddleware bypasses memory cache and sets no-store when refresh=1 is 
   r3.json({ status: true, message: "success", data: [{ slug: "b" }] });
   assert.equal(hits, 2);
   assert.match(r3.headers["Cache-Control"], /no-store/);
+
+  // Subsequent normal request immediately serves the warmed "b" payload from canonical cache
+  let served = null;
+  const r4 = {
+    ...makeRes(),
+    json(body) {
+      served = body;
+      return body;
+    },
+  };
+  mw({ method: "GET", originalUrl: "/api/v1/latest", query: {} }, r4, () => {
+    hits++;
+  });
+  assert.equal(hits, 2);
+  assert.equal(served.data[0].slug, "b");
   clearResponseCache();
 });
 

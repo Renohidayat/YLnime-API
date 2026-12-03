@@ -256,12 +256,14 @@ test("/api/v1/cron/notify enforces CRON_SECRET and handles missing env safely", 
   }
 });
 
-test("detectUpdates captures finished ex-ongoing series into completedUpdates without duplicates", async () => {
+test("detectUpdates captures finished ex-ongoing series into completedUpdates without duplicates or classic re-uploads", async () => {
   const res = await detectUpdates({
+    currentYear: 2026,
     latestItems: [],
     ongoingItems: [
       { title: "Frieren S2", slug: "frieren-s2", thumb: "https://img/f.jpg" },
       { title: "Already Recorded", slug: "already-done", thumb: "" },
+      { title: "Classic 2012 Reupload", slug: "classic-2012", thumb: "" },
     ],
     scheduleGroups: [],
     existingSlugs: [],
@@ -269,25 +271,39 @@ test("detectUpdates captures finished ex-ongoing series into completedUpdates wi
     existingEpisodeBySlug: {
       "frieren-s2": "ep-11",
       "already-done": "ep-12",
+      "classic-2012": "c-23",
     },
     wibContext: { todayDay: "Kamis", yesterdayDay: "Rabu", todayDateStr: "3 desember 2026" },
-    fetchDetailFn: async (slug) =>
-      slug === "frieren-s2"
-        ? {
-            title: "Frieren S2",
-            status: "Completed",
-            type: "TV",
-            year: "2026",
-            episode_count: 12,
-            episodes: [{ episode_id: "ep-12", episode_title: "Episode 12 (End)", date: "3 Desember, 2026" }],
-          }
-        : {
-            title: "Already Recorded",
-            status: "Completed",
-            type: "TV",
-            episode_count: 12,
-            episodes: [{ episode_id: "ep-12", episode_title: "Episode 12 (End)" }],
-          },
+    fetchDetailFn: async (slug) => {
+      if (slug === "frieren-s2") {
+        return {
+          title: "Frieren S2",
+          status: "Completed",
+          type: "TV",
+          year: "2026",
+          episode_count: 12,
+          episodes: [{ episode_id: "ep-12", episode_title: "Episode 12 (End)", date: "3 Desember, 2026" }],
+        };
+      }
+      if (slug === "classic-2012") {
+        return {
+          title: "Classic 2012 Reupload",
+          status: "Completed",
+          type: "TV",
+          year: "2012",
+          episode_count: 24,
+          episodes: [{ episode_id: "c-24", episode_title: "Episode 24 (End)", date: "3 Desember, 2026" }],
+        };
+      }
+      return {
+        title: "Already Recorded",
+        status: "Completed",
+        type: "TV",
+        year: "2026",
+        episode_count: 12,
+        episodes: [{ episode_id: "ep-12", episode_title: "Episode 12 (End)" }],
+      };
+    },
     isFirstRun: false,
   });
 

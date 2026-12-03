@@ -543,9 +543,17 @@ async function triggerCronNotify(req, res) {
     const dryRun = Boolean(req.query && req.query.dry === "1");
     if (!activeNotifyPromise) {
       const { run } = require("../../scripts/notify");
-      activeNotifyPromise = run({ dryRun }).finally(() => {
-        activeNotifyPromise = null;
-      });
+      const { clearResponseCache } = require("../helper/cacheMiddleware");
+      activeNotifyPromise = run({ dryRun, inProcess: true })
+        .then((resData) => {
+          if (!dryRun && resData && resData.sentCount > 0) {
+            clearResponseCache();
+          }
+          return resData;
+        })
+        .finally(() => {
+          activeNotifyPromise = null;
+        });
     }
     const result = await activeNotifyPromise;
     return res.status(200).json({

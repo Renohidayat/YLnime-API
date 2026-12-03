@@ -2,6 +2,33 @@ const { CACHE_MAX_SIZE } = require("../constant/config");
 
 const responseCache = new Map();
 
+function canonicalCacheKey(rawUrl) {
+  const input = String(rawUrl || "/");
+  const qIndex = input.indexOf("?");
+  if (qIndex === -1) return `__express__${input}`;
+
+  const pathPart = input.slice(0, qIndex);
+  const params = new URLSearchParams(input.slice(qIndex + 1));
+  params.delete("refresh");
+  params.delete("_t");
+  const qs = params.toString();
+  return `__express__${qs ? `${pathPart}?${qs}` : pathPart}`;
+}
+
+function setResponseCacheEntry(key, body, durationInSeconds) {
+  if (responseCache.has(key)) {
+    responseCache.delete(key);
+  } else if (responseCache.size >= CACHE_MAX_SIZE) {
+    const oldestKey = responseCache.keys().next().value;
+    responseCache.delete(oldestKey);
+  }
+
+  responseCache.set(key, {
+    data: body,
+    expireAt: Date.now() + durationInSeconds * 1000,
+  });
+}
+
 function hasEmptyPayload(body) {
   if (!body || body.status !== true) return true;
   if (body.data === null || body.data === undefined) return true;
@@ -30,7 +57,7 @@ function cacheMiddleware(durationInSeconds = 600) {
       req.query &&
       (req.query.refresh === "1" || req.query.refresh === "true");
 
-    const key = `__express__${req.originalUrl || req.url}`;
+    const key = canonicalCacheKey(req.originalUrl || req.url);
     const cachedEntry = forceRefresh ? null : responseCache.get(key);
 
     const edgeTtl = Math.max(60, Math.floor(durationInSeconds));
@@ -45,23 +72,16 @@ function cacheMiddleware(durationInSeconds = 600) {
     const originalJson = res.json.bind(res);
 
     res.json = function cachedJson(body) {
+      if (res.statusCode === 200 && !hasEmptyPayload(body)) {
+        setResponseCacheEntry(key, body, durationInSeconds);
+      }
+
       if (forceRefresh) {
         res.set("Cache-Control", "no-store, no-cache, must-revalidate");
         return originalJson(body);
       }
 
       if (res.statusCode === 200 && !hasEmptyPayload(body)) {
-        if (responseCache.has(key)) {
-          responseCache.delete(key);
-        } else if (responseCache.size >= CACHE_MAX_SIZE) {
-          const oldestKey = responseCache.keys().next().value;
-          responseCache.delete(oldestKey);
-        }
-
-        responseCache.set(key, {
-          data: body,
-          expireAt: Date.now() + durationInSeconds * 1000,
-        });
         res.set("Cache-Control", cacheControlValue);
       }
 
@@ -79,3 +99,4 @@ function clearResponseCache() {
 module.exports = cacheMiddleware;
 module.exports.clearResponseCache = clearResponseCache;
 module.exports.hasEmptyPayload = hasEmptyPayload;
+module.exports.canonicalCacheKey = canonicalCacheKey;

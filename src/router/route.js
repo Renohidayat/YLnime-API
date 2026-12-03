@@ -13,7 +13,7 @@ router.get("/api/v1/ongoing", cacheMiddleware(600), controller.getOngoing);
 router.get("/api/v1/completed", cacheMiddleware(600), controller.getCompleted);
 router.get(
   "/api/v1/recently-completed",
-  cacheMiddleware(3600),
+  cacheMiddleware(1800),
   controller.getRecentlyCompleted
 );
 router.get("/api/v1/movie", cacheMiddleware(600), controller.getMovie);
