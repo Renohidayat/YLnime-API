@@ -2,8 +2,8 @@ name: Anime Updates Notifier
 
 on:
   schedule:
-    # Twice-hourly cadence is less aggressively throttled than 15-min crons on GitHub Actions
-    - cron: '11,41 * * * *'
+    # Hourly schedule avoids GitHub Actions dropping frequent 30-min free-tier crons
+    - cron: '23 * * * *'
   workflow_dispatch:
 
 permissions:
