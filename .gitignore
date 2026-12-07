@@ -6,3 +6,5 @@ scratch/
 
 .vercel
 .env*
+AGENTS.md
+PRD.md
